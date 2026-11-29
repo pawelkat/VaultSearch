@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/callback.schema.json",
+  "title": "vault/callback/<bot> callback (JSON-LD)",
+  "description": "Terminal callback published on vault/callback/<bot>. No result body. The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "@context",
+    "schemaVersion",
+    "@id",
+    "@type",
+    "id",
+    "from",
+    "status",
+    "ts"
+  ],
+  "properties": {
+    "@context": {
+      "oneOf": [
+        {
+          "const": "https://pawelkat.github.io/vault-ontology/context/doorbell-v1.jsonld"
+        },
+        {
+          "type": "object"
+        },
+        {
+          "type": "array"
+        }
+      ]
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "@id": {
+      "type": "string",
+      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+    },
+    "@type": {
+      "const": "DoorbellCallback"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "status": {
+      "enum": [
+        "Done",
+        "Offline",
+        "Timeout",
+        "Expired",
+        "Rejected",
+        "Error"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

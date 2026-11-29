@@ -25,6 +25,8 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+vault-common = { path = "../vault-common" }
+vault-doorbell = { path = "../vault-doorbell" }
 vault-rclone = { path = "../vault-rclone" }
 zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }
 

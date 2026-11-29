@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/worker.schema.json",
+  "title": "vault/workers/<worker> liveliness snapshot (JSON-LD)",
+  "description": "JSON-LD document published next to the worker liveliness token. The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "@context",
+    "schemaVersion",
+    "@id",
+    "@type",
+    "workerId",
+    "hostedOn",
+    "runnerKind"
+  ],
+  "properties": {
+    "@context": {
+      "oneOf": [
+        {
+          "const": "https://pawelkat.github.io/vault-ontology/context/doorbell-v1.jsonld"
+        },
+        {
+          "type": "object"
+        },
+        {
+          "type": "array"
+        }
+      ]
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "@id": {
+      "type": "string",
+      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-.+"
+    },
+    "@type": {
+      "const": "Worker"
+    },
+    "workerId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "hostedOn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "@id",
+        "@type",
+        "deviceId"
+      ],
+      "properties": {
+        "@id": {
+          "type": "string",
+          "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+        },
+        "@type": {
+          "const": "Device"
+        },
+        "deviceId": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        }
+      }
+    },
+    "runnerKind": {
+      "enum": [
+        "QwenProxy",
+        "GrokCli"
+      ]
+    },
+    "status": {
+      "enum": [
+        "Idle",
+        "Busy",
+        "QuietHours"
+      ],
+      "description": "Live. Omit when unknown."
+    },
+    "rpcKey": {
+      "type": "string",
+      "pattern": "^vault/rpc/[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "Optional fast-path queryable."
+    }
+  }
+}

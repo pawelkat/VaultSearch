@@ -1,0 +1,13 @@
+[package]
+name = "vault-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared Zenoh session, config-file loader, and presence for vault-events and vault-doorbell"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }

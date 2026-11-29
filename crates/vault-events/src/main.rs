@@ -223,6 +223,29 @@ enum Cmd {
         #[arg(long, default_value = net::CLI_REQUESTER)]
         device: String,
     },
+    /// Doorbell workers online now (`vault/workers/*`) and their snapshots.
+    Workers {
+        #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
+        connect: Vec<String>,
+        /// Requester name sent as `from=`.
+        #[arg(long, default_value = net::CLI_REQUESTER)]
+        device: String,
+    },
+    /// Validate a doorbell request file and put it on `vault/request/<to>`.
+    DoorbellPut {
+        file: PathBuf,
+        #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
+        connect: Vec<String>,
+    },
+    /// Wait until `vault/callback/<bot>` carries a callback for `id`.
+    DoorbellWait {
+        bot: String,
+        id: String,
+        #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
+        connect: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -683,6 +706,63 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             for l in lines {
                 println!("{l}");
             }
+            Ok(())
+        }
+        Cmd::Workers { connect, device } => {
+            let s = zenoh::open(net::client_config(&connect)?).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let rows = vault_doorbell::list_workers(&s, &device, Duration::from_secs(5)).await?;
+            s.close().await?;
+            if rows.is_empty() {
+                println!("(no doorbell workers)");
+                return Ok(());
+            }
+            for row in rows {
+                match &row.snapshot {
+                    Some(doc) => match vault_doorbell::validate_worker(doc) {
+                        Ok(()) => println!(
+                            "{}  status {}",
+                            row.worker_id,
+                            doc.get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("omitted")
+                        ),
+                        Err(err) => println!("{}  invalid snapshot: {err}", row.worker_id),
+                    },
+                    None => println!("{}  (no snapshot)", row.worker_id),
+                }
+                if let Some(doc) = &row.snapshot {
+                    println!("{}", serde_json::to_string_pretty(doc)?);
+                }
+            }
+            Ok(())
+        }
+        Cmd::DoorbellPut { file, connect } => {
+            let bytes = std::fs::read(&file)?;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let s = zenoh::open(net::client_config(&connect)?).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let key = vault_doorbell::put_request(&s, &doc).await?;
+            s.close().await?;
+            println!("put {key}");
+            Ok(())
+        }
+        Cmd::DoorbellWait {
+            bot,
+            id,
+            connect,
+            timeout_secs,
+        } => {
+            let s = zenoh::open(net::client_config(&connect)?).await?;
+            let doc = vault_doorbell::wait_callback(
+                &s,
+                &bot,
+                &id,
+                Duration::from_secs(timeout_secs.max(1)),
+            )
+            .await?;
+            s.close().await?;
+            println!("{}", serde_json::to_string_pretty(&doc)?);
             Ok(())
         }
     }

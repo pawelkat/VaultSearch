@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/request.schema.json",
+  "title": "Doorbell request message (JSON-LD)",
+  "description": "Request the registrar receives and forwards. No status on the message itself (use the record schema for a snapshot with status). The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "@context",
+    "schemaVersion",
+    "@id",
+    "@type",
+    "id",
+    "from",
+    "to",
+    "mode",
+    "body"
+  ],
+  "properties": {
+    "@context": {
+      "oneOf": [
+        {
+          "const": "https://pawelkat.github.io/vault-ontology/context/doorbell-v1.jsonld"
+        },
+        {
+          "type": "object"
+        },
+        {
+          "type": "array"
+        }
+      ]
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "@id": {
+      "type": "string",
+      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+    },
+    "@type": {
+      "const": "DoorbellRequest"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "to": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "mode": {
+      "enum": [
+        "Now",
+        "At",
+        "WhenAvailable"
+      ]
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "onMiss": {
+      "enum": [
+        "Wait",
+        "Fail"
+      ]
+    },
+    "expires": {
+      "type": "string",
+      "pattern": "^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "description": "xsd:duration (for example PT48H)."
+    },
+    "timeout": {
+      "type": "string",
+      "pattern": "^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "description": "xsd:duration (for example PT10M)."
+    },
+    "callback": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "approved": {
+      "type": "boolean"
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "Queued",
+        "Sent",
+        "Acked",
+        "Done",
+        "Offline",
+        "Timeout",
+        "Expired",
+        "Rejected",
+        "Error"
+      ],
+      "description": "On a record only; omit on the request message."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "At"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "required": [
+          "at",
+          "onMiss"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "at"
+              ]
+            },
+            {
+              "required": [
+                "onMiss"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "Now"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "expires"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "At"
+          },
+          "onMiss": {
+            "const": "Fail"
+          }
+        },
+        "required": [
+          "mode",
+          "onMiss"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "expires"
+          ]
+        }
+      }
+    }
+  ]
+}

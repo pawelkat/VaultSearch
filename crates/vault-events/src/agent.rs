@@ -1333,6 +1333,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         }
         None => None,
     };
+    // Doorbell workers share this session. Disabled unless the host config
+    // sets VAULT_DOORBELL_ENABLE=1. A doorbell failure must not stop sync.
+    let _doorbell = match vault_doorbell::start(&session).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::warn!("doorbell module not started: {e}");
+            None
+        }
+    };
     // Our outgoing cache answers chunk queries on its own task, so a long
     // catch-up or fetch in the loop below never stalls a puller.
     let blob_server = {
