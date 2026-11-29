@@ -1,21 +1,29 @@
-//! Doorbell worker loaded by the `vault-events` agent.
+//! Doorbell worker and callback bridge, loaded by the `vault-events` binary.
 //!
-//! The module uses the agent's Zenoh session ([`vault_common`]). It does not
-//! open a second session and it does not run as its own process. Enable it
-//! with `VAULT_DOORBELL_ENABLE=1` in `~/.config/vault-doorbell/config.env`.
+//! Both modules use the process's Zenoh session ([`vault_common`]). They do
+//! not open a second session and they do not run as their own process.
+//!
+//! - Worker: `VAULT_DOORBELL_ENABLE=1` in `~/.config/vault-doorbell/config.env`.
+//! - Callback bridge: `VAULT_DOORBELL_BRIDGE=1` in the same file. Webhook
+//!   URLs live in `~/.config/vault-doorbell/webhooks.env`, never in the vault.
 
+mod bridge;
 mod config;
 mod context;
+mod deliver;
 mod duration;
 mod keys;
 mod model;
 mod plan;
 mod policy;
 mod runner;
+mod spool;
 mod validate;
+mod webhooks;
 mod worker;
 
-pub use config::{config_path, load, Settings};
+pub use bridge::Handle as BridgeHandle;
+pub use config::{config_path, load, load_bridge, webhooks_path, BridgeSettings, Settings};
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
 pub use runner::{RunError, Runner};
 pub use validate::{validate_callback, validate_request, validate_worker};
@@ -44,4 +52,19 @@ pub async fn start(session: &Session) -> Result<Option<Handle>, BoxError> {
             Ok(Some(spawn(session.clone(), settings, runner).await?))
         }
     }
+}
+
+/// Start the callback bridge when `VAULT_DOORBELL_BRIDGE=1`.
+/// `Ok(None)` means it is off, or another process already holds the lock.
+/// A failure here must not stop the hub or agent.
+pub async fn start_bridge(session: &Session) -> Result<Option<BridgeHandle>, BoxError> {
+    bridge::start(session).await
+}
+
+/// Start the callback bridge with explicit settings (tests and the example).
+pub async fn spawn_bridge(
+    session: Session,
+    settings: BridgeSettings,
+) -> Result<Option<BridgeHandle>, BoxError> {
+    bridge::spawn(session, settings).await
 }

@@ -1342,6 +1342,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             None
         }
     };
+    // Callback bridge: VAULT_DOORBELL_BRIDGE=1. A lock keeps only one of
+    // the hub or this agent running it. A failure must not stop sync.
+    let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::warn!("doorbell callback bridge not started: {e}");
+            None
+        }
+    };
     // Our outgoing cache answers chunk queries on its own task, so a long
     // catch-up or fetch in the loop below never stalls a puller.
     let blob_server = {

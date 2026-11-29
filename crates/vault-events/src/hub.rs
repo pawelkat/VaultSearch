@@ -190,6 +190,16 @@ pub async fn run(
     );
     let hub_build = format!("vault-events {}", net::build_version());
     tracing::info!("hub {} build {hub_build}", opts.name);
+    // Callback bridge shares this session when VAULT_DOORBELL_BRIDGE=1. A
+    // lock keeps only one of the hub or the agent running it. A failure
+    // must not stop the hub.
+    let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::warn!("doorbell callback bridge not started: {e}");
+            None
+        }
+    };
     let partial_dir = opts.data_dir.join("partial");
     // Finished pulls: (sha256, the reference to store if the pull worked).
     let (pulled_tx, mut pulled_rx) = mpsc::unbounded_channel::<(String, Option<NoteEvent>)>();

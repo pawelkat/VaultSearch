@@ -3259,12 +3259,15 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "jsonschema",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
+ "ureq",
  "vault-common",
  "zenoh",
 ]

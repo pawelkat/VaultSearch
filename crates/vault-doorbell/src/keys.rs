@@ -32,6 +32,35 @@ pub fn worker_id_of_key(key: &str) -> Option<&str> {
     is_slug(id).then_some(id)
 }
 
+/// Subscriber key for the callback bridge.
+pub const CALLBACK_WILDCARD: &str = "vault/callback/**";
+
+pub fn callback_bot_of_key(key: &str) -> Option<&str> {
+    let id = key.strip_prefix("vault/callback/")?;
+    is_slug(id).then_some(id)
+}
+
+/// File-name stem for a request or callback id.
+pub fn safe_file_stem(id: &str) -> String {
+    let mut out: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push_str("request");
+    }
+    if out.len() > 120 {
+        out.truncate(120);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +77,15 @@ mod tests {
             Some("towerx-qwen")
         );
         assert_eq!(worker_id_of_key("vault/workers/a/b"), None);
+        assert_eq!(
+            callback_bot_of_key("vault/callback/grok-bot"),
+            Some("grok-bot")
+        );
+        assert_eq!(
+            callback_bot_of_key("vault/callback/koder-test"),
+            Some("koder-test")
+        );
+        assert_eq!(callback_bot_of_key("vault/callback/a/b"), None);
+        assert_eq!(safe_file_stem("req/1 x"), "req_1_x");
     }
 }
