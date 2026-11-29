@@ -14,32 +14,104 @@
 #   vault-search-watchdog install-hook  hook start-sand-box so the loop starts at box boot
 #   vault-search-watchdog uninstall-hook
 #
+#   vault-search-watchdog install-shell-bootstrap
+#       idempotent block in ~/.bashrc and ~/.profile so a login/interactive
+#       shell can restart the loop if an image update dropped the boot hook
+#
 # Environment (optional):
 #   VAULT_SEARCH_WATCHDOG_INTERVAL  loop sleep seconds (default 15)
 #   VAULT_SEARCH_RUNTIME_DIR        default /tmp/xdg-runtime-box-vault (keep this
 #                                   so the vault-search skill glob still matches)
+#   VAULT_SEARCH_LOG_DIR            default ~/.local/share/vault-search/logs
+#                                   (durable on the Grok Bot box store; not
+#                                   ~/.local/state, which the store ignores)
+#   VAULT_SEARCH_LOG_MAX_BYTES      rotate a log when it exceeds this (default
+#                                   2097152). 0 disables rotation.
+#   VAULT_SEARCH_STATE_DIR          pid/lock files (default ~/.local/state/vault-search)
+#
+# Event sync (vault-events hub + agent), OFF unless enabled in
+# ~/.config/vault-events/config.env (or VAULT_EVENTS_CONFIG):
+#   VAULT_EVENTS_ENABLE=1           start/supervise `vault-events hub` and
+#                                   `vault-events agent` (default 0 = off)
+#   VAULT_EVENTS_HUB=1              run the hub on this host (default 1)
+#   VAULT_EVENTS_DEVICE=box         device id in events / conflict names
+#   VAULT_EVENTS_LISTEN=tcp/0.0.0.0:7447   hub listen endpoint
+#   VAULT_EVENTS_CONNECT=tcp/127.0.0.1:7447 agent hub endpoint
+#   VAULT_EVENTS_HUB_CONNECT=""     space-separated routers the hub dials out
+#                                   to (e.g. tcp/note4.<tailnet>.ts.net:7447);
+#                                   the way in when this host cannot accept
+#                                   inbound tailnet connections
+#   VAULT_EVENTS_BACKUP=0           1 = hub runs `vault-rclone backup`
+#                                   (one-way copy --update to Drive)
+#   VAULT_EVENTS_BACKUP_DRY_RUN=1   backup with --dry-run only (default 1)
+#   VAULT_EVENTS_DISABLE_BISYNC=0   1 = start vault-searchd without
+#                                   --sync-interval (event path primary)
+# Logs: hub.log and agent.log next to the others, same rotation.
+# Binaries are looked up in ~/.local/bin, then ~/.local/share/vault-search/bin
+# (the latter survives a box store hydrate that drops ~/.local/bin).
 set -euo pipefail
 
 PATH="${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export PATH
 
-STATE_DIR="${HOME}/.local/state/vault-search"
+STATE_DIR="${VAULT_SEARCH_STATE_DIR:-${HOME}/.local/state/vault-search}"
 SHARE_DIR="${HOME}/.local/share/vault-search"
+LOG_DIR="${VAULT_SEARCH_LOG_DIR:-${SHARE_DIR}/logs}"
+LOG_MAX_BYTES="${VAULT_SEARCH_LOG_MAX_BYTES:-2097152}"
 RUNTIME_DIR="${VAULT_SEARCH_RUNTIME_DIR:-/tmp/xdg-runtime-box-vault}"
 SOCK="${RUNTIME_DIR}/vault-search.sock"
 EMBED_URL="http://127.0.0.1:8081"
 EMBED_HEALTH="${EMBED_URL}/health"
 EMBED_PY_VENV="${SHARE_DIR}/venv/bin/python"
-SEARCHD="${HOME}/.local/bin/vault-searchd"
+DURABLE_BIN="${SHARE_DIR}/bin"
+find_bin() {
+	local name="${1}"
+	if [ -x "${HOME}/.local/bin/${name}" ]; then
+		printf '%s\n' "${HOME}/.local/bin/${name}"
+	elif [ -x "${DURABLE_BIN}/${name}" ]; then
+		printf '%s\n' "${DURABLE_BIN}/${name}"
+	else
+		printf '%s\n' "${HOME}/.local/bin/${name}"
+	fi
+}
+SEARCHD="$(find_bin vault-searchd)"
+EVENTS_BIN="$(find_bin vault-events)"
+EVENTS_CONFIG="${VAULT_EVENTS_CONFIG:-${HOME}/.config/vault-events/config.env}"
+EVENTS_SHARE="${HOME}/.local/share/vault-events"
 INDEX="${SHARE_DIR}/index.db"
 SYNC_CONFIG="${HOME}/.config/vault-rclone/config.env"
 INTERVAL="${VAULT_SEARCH_WATCHDOG_INTERVAL:-15}"
 EMBED_WAIT_SECS="${VAULT_SEARCH_EMBED_WAIT_SECS:-180}"
 HOOK_TARGET="/usr/local/bin/start-sand-box"
 
+rotate_log() {
+	# Copy-truncate so a process that already has the file open (embedder,
+	# searchd, a redirected loop) keeps writing to the same inode.
+	local f="${1:-}" sz=0
+	[ -n "${f}" ] && [ -f "${f}" ] || return 0
+	[ "${LOG_MAX_BYTES}" -gt 0 ] 2>/dev/null || return 0
+	sz="$(wc -c <"${f}" 2>/dev/null || printf '0')"
+	sz="${sz#"${sz%%[![:space:]]*}"}"
+	sz="${sz%"${sz##*[![:space:]]}"}"
+	if [ "${sz:-0}" -gt "${LOG_MAX_BYTES}" ]; then
+		cp -p "${f}" "${f}.1" 2>/dev/null || true
+		: >"${f}"
+	fi
+}
+
+rotate_logs() {
+	mkdir -p "${LOG_DIR}"
+	rotate_log "${LOG_DIR}/watchdog.log"
+	rotate_log "${LOG_DIR}/embed.log"
+	rotate_log "${LOG_DIR}/searchd.log"
+	rotate_log "${LOG_DIR}/hub.log"
+	rotate_log "${LOG_DIR}/agent.log"
+}
+
 log() {
-	mkdir -p "${STATE_DIR}"
-	printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"${STATE_DIR}/watchdog.log"
+	mkdir -p "${LOG_DIR}"
+	rotate_log "${LOG_DIR}/watchdog.log"
+	printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"${LOG_DIR}/watchdog.log"
 	if [ -t 2 ]; then
 		printf '%s\n' "$*" >&2
 	fi
@@ -111,10 +183,11 @@ start_embedder() {
 		log "embedder venv python missing: ${EMBED_PY_VENV}"
 		return 1
 	fi
-	mkdir -p "${STATE_DIR}"
+	mkdir -p "${STATE_DIR}" "${LOG_DIR}"
+	rotate_logs
 	log "starting embedder: ${py} -u ${script}"
 	# setsid so a later shell exit does not SIGHUP the model server.
-	setsid nohup "${py}" -u "${script}" >>"${STATE_DIR}/embed.log" 2>&1 8>&- 9>&- &
+	setsid nohup "${py}" -u "${script}" >>"${LOG_DIR}/embed.log" 2>&1 8>&- 9>&- &
 	echo $! >"${STATE_DIR}/embed.pid"
 	if ! wait_for_embed; then
 		log "embedder did not become healthy within ${EMBED_WAIT_SECS}s"
@@ -150,12 +223,15 @@ start_searchd() {
 		}
 	fi
 	vault="$(vault_root)"
-	mkdir -p "${STATE_DIR}" "${SHARE_DIR}" "${RUNTIME_DIR}"
+	mkdir -p "${STATE_DIR}" "${SHARE_DIR}" "${LOG_DIR}" "${RUNTIME_DIR}"
 	chmod 700 "${RUNTIME_DIR}" || true
 	# Intentionally not inheriting the agent's XDG_RUNTIME_DIR.
 	export XDG_RUNTIME_DIR="${RUNTIME_DIR}"
+	# rclone bisync --resync hung for minutes on HTTP/2 via the box egress
+	# proxy (idle connections, no listing progress). HTTP/1.1 is reliable here.
+	export RCLONE_DISABLE_HTTP2=true
 	log "starting vault-searchd (socket ${SOCK})"
-	if [ -f "${SYNC_CONFIG}" ]; then
+	if [ -f "${SYNC_CONFIG}" ] && ! { events_enabled && [ "$(events_get VAULT_EVENTS_DISABLE_BISYNC 0)" = "1" ]; }; then
 		setsid nohup "${SEARCHD}" serve \
 			--vault "${vault}" \
 			--index "${INDEX}" \
@@ -163,14 +239,14 @@ start_searchd() {
 			--dim 768 \
 			--sync-interval 120 \
 			--sync-config "${SYNC_CONFIG}" \
-			>>"${STATE_DIR}/searchd.log" 2>&1 8>&- 9>&- &
+			>>"${LOG_DIR}/searchd.log" 2>&1 8>&- 9>&- &
 	else
 		setsid nohup "${SEARCHD}" serve \
 			--vault "${vault}" \
 			--index "${INDEX}" \
 			--embed-url "${EMBED_URL}/v1/embeddings" \
 			--dim 768 \
-			>>"${STATE_DIR}/searchd.log" 2>&1 8>&- 9>&- &
+			>>"${LOG_DIR}/searchd.log" 2>&1 8>&- 9>&- &
 	fi
 	echo $! >"${STATE_DIR}/searchd.pid"
 	local i
@@ -185,15 +261,118 @@ start_searchd() {
 	return 1
 }
 
+# --- vault-events (event sync, stage 1) ---------------------------------
+
+# Value of KEY from the events config file (environment wins), or DEFAULT.
+events_get() {
+	local key="${1}" def="${2:-}" val=""
+	val="$(printenv "${key}" 2>/dev/null || true)"
+	if [ -z "${val}" ] && [ -f "${EVENTS_CONFIG}" ]; then
+		# shellcheck disable=SC1090
+		val="$(. "${EVENTS_CONFIG}" >/dev/null 2>&1; eval "printf '%s' \"\${${key}:-}\"")"
+	fi
+	printf '%s' "${val:-${def}}"
+}
+
+events_enabled() {
+	[ "$(events_get VAULT_EVENTS_ENABLE 0)" = "1" ]
+}
+
+events_pids() {
+	local role="${1}"
+	ps -eo pid=,args= | awk -v r="vault-events ${role}" 'index($0, r) && !/awk / { print $1 }'
+}
+
+hub_healthy() {
+	[ -n "$(events_pids hub)" ]
+}
+
+agent_healthy() {
+	[ -n "$(events_pids agent)" ]
+}
+
+start_events_hub() {
+	[ "$(events_get VAULT_EVENTS_HUB 1)" = "1" ] || return 0
+	if hub_healthy; then
+		return 0
+	fi
+	if [ ! -x "${EVENTS_BIN}" ]; then
+		log "vault-events missing at ${EVENTS_BIN}"
+		return 1
+	fi
+	local listen args=()
+	listen="$(events_get VAULT_EVENTS_LISTEN tcp/0.0.0.0:7447)"
+	args=(hub --data-dir "${EVENTS_SHARE}/hub" --listen "${listen}" --name "$(events_get VAULT_EVENTS_DEVICE box)")
+	local ep
+	for ep in $(events_get VAULT_EVENTS_HUB_CONNECT ""); do
+		args+=(--connect "${ep}")
+	done
+	if [ "$(events_get VAULT_EVENTS_BACKUP 0)" = "1" ] && [ -f "${SYNC_CONFIG}" ]; then
+		args+=(--backup-config "${SYNC_CONFIG}")
+		if [ "$(events_get VAULT_EVENTS_BACKUP_DRY_RUN 1)" = "1" ]; then
+			args+=(--backup-dry-run)
+		fi
+	fi
+	mkdir -p "${EVENTS_SHARE}/hub" "${LOG_DIR}" "${STATE_DIR}"
+	export RCLONE_DISABLE_HTTP2=true
+	log "starting vault-events ${args[*]}"
+	setsid nohup "${EVENTS_BIN}" "${args[@]}" >>"${LOG_DIR}/hub.log" 2>&1 8>&- 9>&- &
+	echo $! >"${STATE_DIR}/events-hub.pid"
+	sleep 1
+	if hub_healthy; then
+		log "vault-events hub running (pid $(events_pids hub | head -n1))"
+		return 0
+	fi
+	log "vault-events hub exited at start; see ${LOG_DIR}/hub.log"
+	return 1
+}
+
+start_events_agent() {
+	if agent_healthy; then
+		return 0
+	fi
+	if [ ! -x "${EVENTS_BIN}" ]; then
+		log "vault-events missing at ${EVENTS_BIN}"
+		return 1
+	fi
+	local vault
+	vault="$(vault_root)"
+	mkdir -p "${EVENTS_SHARE}/agent" "${LOG_DIR}" "${STATE_DIR}"
+	log "starting vault-events agent (vault ${vault})"
+	setsid nohup "${EVENTS_BIN}" agent \
+		--vault "${vault}" \
+		--device "$(events_get VAULT_EVENTS_DEVICE box)" \
+		--state-dir "${EVENTS_SHARE}/agent" \
+		--connect "$(events_get VAULT_EVENTS_CONNECT tcp/127.0.0.1:7447)" \
+		>>"${LOG_DIR}/agent.log" 2>&1 8>&- 9>&- &
+	echo $! >"${STATE_DIR}/events-agent.pid"
+	sleep 1
+	if agent_healthy; then
+		log "vault-events agent running (pid $(events_pids agent | head -n1))"
+		return 0
+	fi
+	log "vault-events agent exited at start; see ${LOG_DIR}/agent.log"
+	return 1
+}
+
+start_events() {
+	events_enabled || return 0
+	start_events_hub || true
+	start_events_agent || true
+}
+
 cmd_once() {
-	mkdir -p "${STATE_DIR}"
+	mkdir -p "${STATE_DIR}" "${LOG_DIR}"
 	exec 8>"${STATE_DIR}/watchdog-once.lock"
 	if ! flock -w 120 8; then
 		log "once: could not acquire lock"
 		return 1
 	fi
-	start_embedder
-	start_searchd
+	rotate_logs
+	ensure_hook || true
+	start_embedder || true
+	start_searchd || true
+	start_events
 }
 
 cmd_status() {
@@ -213,6 +392,15 @@ cmd_status() {
 	printf 'embedder: %s (%s)\n' "${embed}" "${EMBED_URL}"
 	printf 'searchd:  %s (socket %s)\n' "${daemon}" "${SOCK}"
 	printf 'loop:     %s\n' "${loop}"
+	if events_enabled; then
+		local hub="down" agent="down"
+		hub_healthy && hub="up (pid $(events_pids hub | head -n1))"
+		agent_healthy && agent="up (pid $(events_pids agent | head -n1))"
+		[ "$(events_get VAULT_EVENTS_HUB 1)" = "1" ] || hub="not on this host"
+		printf 'events:   hub %s, agent %s\n' "${hub}" "${agent}"
+	else
+		printf 'events:   off (VAULT_EVENTS_ENABLE!=1 in %s)\n' "${EVENTS_CONFIG}"
+	fi
 	if searchd_healthy; then
 		"${SEARCHD}" status --socket "${SOCK}" || true
 	fi
@@ -228,7 +416,7 @@ loop_running() {
 }
 
 cmd_loop() {
-	mkdir -p "${STATE_DIR}"
+	mkdir -p "${STATE_DIR}" "${LOG_DIR}"
 	exec 9>"${STATE_DIR}/watchdog-loop.lock"
 	if ! flock -n 9; then
 		log "loop already running"
@@ -244,13 +432,14 @@ cmd_loop() {
 }
 
 cmd_detach_loop() {
-	mkdir -p "${STATE_DIR}"
+	# Cheap no-op when the loop is up: no log, no sleep. Shell startup
+	# (and a second concurrent detach) must not print or stall.
 	if loop_running; then
-		log "watchdog loop already running"
 		exit 0
 	fi
+	mkdir -p "${STATE_DIR}" "${LOG_DIR}"
 	# New session, no controlling tty. The child takes watchdog-loop.lock.
-	setsid "$0" loop </dev/null >>"${STATE_DIR}/watchdog.log" 2>&1 &
+	setsid "$0" loop </dev/null >>"${LOG_DIR}/watchdog.log" 2>&1 &
 	local pid=$!
 	echo "${pid}" >"${STATE_DIR}/watchdog-loop.pid"
 	local i
@@ -275,13 +464,15 @@ cmd_detach_loop() {
 }
 
 install_self() {
-	mkdir -p "${HOME}/.local/bin"
-	local self
+	mkdir -p "${HOME}/.local/bin" "${DURABLE_BIN}"
+	local self dest
 	self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
-	if [ "${self}" != "${HOME}/.local/bin/vault-search-watchdog" ]; then
-		cp -f "${self}" "${HOME}/.local/bin/vault-search-watchdog"
-		chmod 0755 "${HOME}/.local/bin/vault-search-watchdog"
-	fi
+	for dest in "${HOME}/.local/bin/vault-search-watchdog" "${DURABLE_BIN}/vault-search-watchdog"; do
+		if [ "${self}" != "${dest}" ]; then
+			cp -f "${self}" "${dest}"
+			chmod 0755 "${dest}"
+		fi
+	done
 }
 
 cmd_install_hook() {
@@ -299,8 +490,14 @@ cmd_install_hook() {
 	tmp="$(mktemp)"
 	patched="$(mktemp)"
 	mkdir -p "${SHARE_DIR}"
-	# Keep the first backup only, so later re-installs do not overwrite the original.
-	if [ ! -f "${backup}" ]; then
+	# When the hook is missing (typical after an image update), the live
+	# script is the new original: back it up first, and keep a previous
+	# backup if the content changed. If the hook is already present, leave
+	# the unhooked backup alone.
+	if ! grep -q 'vault-search-watchdog hook' "${HOOK_TARGET}"; then
+		if [ -f "${backup}" ] && ! cmp -s "${HOOK_TARGET}" "${backup}"; then
+			cp -a "${backup}" "${backup}.prev" || true
+		fi
 		sudo -n cp -a "${HOOK_TARGET}" "${backup}"
 		sudo -n chown "$(id -u):$(id -g)" "${backup}"
 	fi
@@ -315,13 +512,17 @@ start = "# >>> vault-search-watchdog hook >>>\n"
 end = "# <<< vault-search-watchdog hook <<<\n"
 body = """# >>> vault-search-watchdog hook >>>
 # Start embedder + vault-searchd on box boot. systemd is not PID 1 on this image.
-if [ -x /home/box/.local/bin/vault-search-watchdog ]; then
+# ~/.local/bin can be dropped by a store hydrate; ~/.local/share survives.
+_vs_wd=/home/box/.local/bin/vault-search-watchdog
+[ -x "${_vs_wd}" ] || _vs_wd=/home/box/.local/share/vault-search/bin/vault-search-watchdog
+if [ -x "${_vs_wd}" ]; then
 	if [ "${#AS_BOX[@]}" -gt 0 ] 2>/dev/null; then
-		"${AS_BOX[@]}" /home/box/.local/bin/vault-search-watchdog detach-loop >>/tmp/vault-search-watchdog-boot.log 2>&1 || true
+		"${AS_BOX[@]}" "${_vs_wd}" detach-loop >>/tmp/vault-search-watchdog-boot.log 2>&1 || true
 	else
-		/usr/bin/runuser -u box -- /home/box/.local/bin/vault-search-watchdog detach-loop >>/tmp/vault-search-watchdog-boot.log 2>&1 || true
+		/usr/bin/runuser -u box -- "${_vs_wd}" detach-loop >>/tmp/vault-search-watchdog-boot.log 2>&1 || true
 	fi
 fi
+unset _vs_wd
 # <<< vault-search-watchdog hook <<<
 """
 if start in src and end in src:
@@ -355,6 +556,7 @@ PY
 		return 1
 	fi
 	log "installed boot hook in ${HOOK_TARGET} (backup ${backup})"
+	cmd_install_shell_bootstrap || true
 }
 
 cmd_uninstall_hook() {
@@ -399,9 +601,121 @@ PY
 	log "removed boot hook from ${HOOK_TARGET}"
 }
 
+# True when the current start-sand-box already contains our hook.
+hook_present() {
+	[ -f "${HOOK_TARGET}" ] && grep -q 'vault-search-watchdog hook' "${HOOK_TARGET}"
+}
+
+# Reinstall the boot hook if an image update replaced start-sand-box.
+# Never fail the caller: a sudo/permission problem is logged and we continue
+# so embedder/searchd still start. bash -n is enforced inside install-hook.
+ensure_hook() {
+	if hook_present; then
+		return 0
+	fi
+	if [ ! -f "${HOOK_TARGET}" ]; then
+		log "ensure-hook: ${HOOK_TARGET} is missing"
+		return 0
+	fi
+	if ! command -v sudo >/dev/null 2>&1 || ! sudo -n true 2>/dev/null; then
+		log "ensure-hook: hook missing in ${HOOK_TARGET} but cannot sudo -n; continuing"
+		return 0
+	fi
+	log "ensure-hook: boot hook missing in ${HOOK_TARGET}; reinstalling"
+	if cmd_install_hook; then
+		return 0
+	fi
+	log "ensure-hook: reinstall failed; continuing without the boot hook"
+	return 0
+}
+
+# Silent, cheap snippet: pidfile + kill -0, only spawn if the loop is down.
+# Background + disown so an interactive shell does not print a job number or wait.
+shell_bootstrap_body() {
+	cat <<'EOF'
+# >>> vault-search-watchdog bootstrap >>>
+# If an image update dropped the start-sand-box hook, a login or interactive
+# shell can restart the supervisor. No-op and silent when the loop is up.
+# The default Cursor/Grok Shell tool is non-interactive and does not source
+# ~/.bashrc (it returns at the interactive guard); use bash -l or bash -i.
+_vs_wd="${HOME}/.local/bin/vault-search-watchdog"
+[ -x "${_vs_wd}" ] || _vs_wd="${HOME}/.local/share/vault-search/bin/vault-search-watchdog"
+_vs_pidf="${HOME}/.local/state/vault-search/watchdog-loop.pid"
+if [ -n "${VAULT_SEARCH_STATE_DIR:-}" ]; then
+	_vs_pidf="${VAULT_SEARCH_STATE_DIR}/watchdog-loop.pid"
+fi
+if [ -x "${_vs_wd}" ]; then
+	_vs_pid="$(tr -dc '0-9' <"${_vs_pidf}" 2>/dev/null || true)"
+	if [ -z "${_vs_pid}" ] || ! kill -0 "${_vs_pid}" 2>/dev/null; then
+		nohup "${_vs_wd}" detach-loop >/dev/null 2>&1 &
+		disown 2>/dev/null || true
+	fi
+fi
+unset _vs_wd _vs_pidf _vs_pid
+# <<< vault-search-watchdog bootstrap <<<
+EOF
+}
+
+# Idempotently insert or replace the marked block in an existing shell rc file.
+install_shell_block() {
+	local file="${1:-}"
+	[ -n "${file}" ] || return 0
+	if [ ! -e "${file}" ]; then
+		# Do not create ~/.profile / ~/.bashrc from scratch on a host
+		# that never had them; only patch files that already exist.
+		# (This box's files live in /home/box and survive store hydrate.)
+		log "install-shell-bootstrap: ${file} does not exist, skipping"
+		return 0
+	fi
+	if [ ! -w "${file}" ]; then
+		log "install-shell-bootstrap: ${file} is not writable"
+		return 1
+	fi
+	local tmp
+	tmp="$(mktemp)"
+	bodyf="$(mktemp)"
+	shell_bootstrap_body >"${bodyf}"
+	python3 - "${file}" "${tmp}" "${bodyf}" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+dest = pathlib.Path(sys.argv[2])
+src = path.read_text()
+start = "# >>> vault-search-watchdog bootstrap >>>\n"
+end = "# <<< vault-search-watchdog bootstrap <<<\n"
+body = pathlib.Path(sys.argv[3]).read_text()
+if not body.endswith("\n"):
+    body += "\n"
+if start in src and end in src:
+    pre, rest = src.split(start, 1)
+    _, post = rest.split(end, 1)
+    if post.startswith("\n"):
+        post = post[1:]
+    out = pre + body + post
+else:
+    if src and not src.endswith("\n"):
+        src += "\n"
+    out = src + "\n" + body
+dest.write_text(out)
+PY
+	rm -f "${bodyf}"
+	if [ ! -s "${tmp}" ]; then
+		rm -f "${tmp}"
+		log "install-shell-bootstrap: patch for ${file} produced an empty file"
+		return 1
+	fi
+	cp -f "${tmp}" "${file}"
+	rm -f "${tmp}"
+	log "install-shell-bootstrap: updated ${file}"
+}
+
+cmd_install_shell_bootstrap() {
+	install_shell_block "${HOME}/.bashrc"
+	install_shell_block "${HOME}/.profile"
+}
+
 usage() {
 	cat <<'EOF'
-Usage: vault-search-watchdog <once|loop|detach-loop|status|install-hook|uninstall-hook>
+Usage: vault-search-watchdog <once|loop|detach-loop|status|install-hook|uninstall-hook|install-shell-bootstrap>
 EOF
 }
 
@@ -414,6 +728,7 @@ main() {
 	status | --status) cmd_status ;;
 	install-hook | --install-hook) cmd_install_hook ;;
 	uninstall-hook | --uninstall-hook) cmd_uninstall_hook ;;
+	install-shell-bootstrap | --install-shell-bootstrap) cmd_install_shell_bootstrap ;;
 	-h | --help) usage ;;
 	*)
 		usage >&2
