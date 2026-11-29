@@ -15,7 +15,7 @@ use zenoh::sample::Locality;
 use zenoh::Session;
 
 use crate::config::Settings;
-use crate::keys::{callback_key, is_slug, request_key, worker_key};
+use crate::keys::{callback_key, is_slug, request_key, safe_file_stem, worker_key};
 use crate::model::{
     callback_document, now_rfc3339, parse_request, worker_snapshot, LooseRequest, Mode, Request,
 };
@@ -378,7 +378,7 @@ fn claim_seen(dir: &Path, id: &str) -> Result<bool, ()> {
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(seen.join(sanitize(id)))
+        .open(seen.join(safe_file_stem(id)))
     {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -403,7 +403,7 @@ fn write_run_log(live: &Live, req: &Request, status: &str, proxy_note: Option<&s
         doc["proxy"] = json!(note);
     }
     let _ = fs::write(
-        runs.join(format!("{}.json", sanitize(&req.id))),
+        runs.join(format!("{}.json", safe_file_stem(&req.id))),
         serde_json::to_vec(&doc).unwrap_or_default(),
     );
 }
@@ -414,26 +414,6 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::At => "At",
         Mode::WhenAvailable => "WhenAvailable",
     }
-}
-
-fn sanitize(id: &str) -> String {
-    let mut out: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if out.is_empty() {
-        out.push_str("request");
-    }
-    if out.len() > 120 {
-        out.truncate(120);
-    }
-    out
 }
 
 /// A worker that answered `vault/workers/*`, plus the snapshot if the
