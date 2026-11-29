@@ -1,4 +1,8 @@
 //! Zenoh plumbing: session configs, publish, and catch-up queries.
+//!
+//! Session configs, `from=` selectors, and router counting live in
+//! [`vault_common::session`]. This module re-exports them and keeps the
+//! note-event queries.
 
 use std::time::Duration;
 
@@ -6,77 +10,20 @@ use serde::{Deserialize, Serialize};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, QueryTarget};
 use zenoh::sample::Locality;
-use zenoh::{Config, Session};
+use zenoh::Session;
 
 use crate::event::{NoteEvent, Stamp};
 use crate::history::HistoryReply;
 use crate::key;
 
-pub const DEFAULT_PORT: u16 = 7447;
-
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
-
-/// Requester label when a query carries no (valid) `from` parameter.
-pub const UNKNOWN_REQUESTER: &str = "unknown";
-/// `from` value of the command-line tools.
-pub const CLI_REQUESTER: &str = "cli";
-
-/// Add `from=<device>` to a selector (`key` or `key?a=b`), so the answering
-/// side can log who asked. Servers that ignore it answer as before.
-pub fn with_from(selector: &str, from: &str) -> String {
-    let sep = if selector.contains('?') { ';' } else { '?' };
-    format!("{selector}{sep}from={}", clean_device(Some(from)))
-}
-
-/// A device label safe for logs and keys: ASCII letters, digits, `-`, `_`,
-/// `.`, at most 64 chars; anything else (or nothing) is `unknown`.
-pub fn clean_device(v: Option<&str>) -> String {
-    match v {
-        Some(d)
-            if !d.is_empty()
-                && d.len() <= 64
-                && d.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
-        {
-            d.to_string()
-        }
-        _ => UNKNOWN_REQUESTER.to_string(),
-    }
-}
-
-/// Who sent `query` (its `from` parameter), or `unknown`.
-pub fn requester(query: &zenoh::query::Query) -> String {
-    clean_device(query.parameters().get("from"))
-}
+pub use vault_common::session::{
+    clean_device, client_config, requester, router_config, router_count, with_from, BoxError,
+    CLI_REQUESTER, DEFAULT_PORT, UNKNOWN_REQUESTER,
+};
 
 /// `<crate version>+<git short sha>` of this build.
 pub fn build_version() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("VAULT_EVENTS_GIT"))
-}
-
-fn json_list(items: &[String]) -> String {
-    serde_json::to_string(items).expect("strings serialize")
-}
-
-/// Hub: a Zenoh router listening on `listen` (e.g. `tcp/0.0.0.0:7447`).
-/// Multicast scouting is off: peers are reached over explicit tailnet
-/// endpoints, never by LAN discovery.
-pub fn router_config(listen: &[String], connect: &[String]) -> Result<Config, BoxError> {
-    let mut c = Config::default();
-    c.insert_json5("mode", "\"router\"")?;
-    c.insert_json5("listen/endpoints", &json_list(listen))?;
-    c.insert_json5("connect/endpoints", &json_list(connect))?;
-    c.insert_json5("scouting/multicast/enabled", "false")?;
-    Ok(c)
-}
-
-/// Agent: a Zenoh client of the hub router(s).
-pub fn client_config(connect: &[String]) -> Result<Config, BoxError> {
-    let mut c = Config::default();
-    c.insert_json5("mode", "\"client\"")?;
-    c.insert_json5("connect/endpoints", &json_list(connect))?;
-    c.insert_json5("scouting/multicast/enabled", "false")?;
-    Ok(c)
 }
 
 /// Publish one event, blocking under congestion instead of dropping it, and
@@ -187,11 +134,6 @@ pub async fn fetch_history(
         }
     }
     Ok(None)
-}
-
-/// Number of routers this session is connected to right now.
-pub async fn router_count(session: &Session) -> usize {
-    session.info().routers_zid().await.count()
 }
 
 #[cfg(test)]

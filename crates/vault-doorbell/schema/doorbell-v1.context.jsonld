@@ -1,0 +1,99 @@
+{
+  "@context": {
+    "@version": 1.1,
+    "@vocab": "https://pawelkat.github.io/vault-ontology/ns#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "vid": "https://pawelkat.github.io/vault-ontology/id/",
+    "hostedOn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#hostedOn",
+      "@type": "@id"
+    },
+    "deviceId": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#deviceId"
+    },
+    "rpcKey": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#rpcKey"
+    },
+    "runnerKind": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#runnerKind",
+      "@type": "@vocab"
+    },
+    "workerId": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#workerId"
+    },
+    "approved": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#approved",
+      "@type": "xsd:boolean"
+    },
+    "at": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#scheduledAt",
+      "@type": "xsd:dateTime"
+    },
+    "body": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requestBody"
+    },
+    "callback": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#callbackBot"
+    },
+    "expires": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#expires",
+      "@type": "xsd:duration"
+    },
+    "from": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#fromActor"
+    },
+    "id": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requestId"
+    },
+    "mode": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requestMode",
+      "@type": "@vocab"
+    },
+    "onMiss": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#onMiss",
+      "@type": "@vocab"
+    },
+    "timeout": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#timeout",
+      "@type": "xsd:duration"
+    },
+    "to": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#toActor"
+    },
+    "reason": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#reason"
+    },
+    "ts": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#timestamp",
+      "@type": "xsd:dateTime"
+    },
+    "Worker": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#Worker",
+      "@context": {
+        "status": {
+          "@id": "https://pawelkat.github.io/vault-ontology/ns#workerStatus",
+          "@type": "@vocab"
+        }
+      }
+    },
+    "DoorbellCallback": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#DoorbellCallback",
+      "@context": {
+        "status": {
+          "@id": "https://pawelkat.github.io/vault-ontology/ns#requestStatus",
+          "@type": "@vocab"
+        }
+      }
+    },
+    "DoorbellRequestRecord": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#DoorbellRequestRecord",
+      "@context": {
+        "status": {
+          "@id": "https://pawelkat.github.io/vault-ontology/ns#requestStatus",
+          "@type": "@vocab"
+        }
+      }
+    },
+    "schemaVersion": null
+  }
+}

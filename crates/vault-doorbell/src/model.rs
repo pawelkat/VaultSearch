@@ -1,0 +1,211 @@
+//! JSON builders for doorbell payloads. Unknown values are omitted.
+//! Builders never emit JSON null.
+
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::keys::is_slug;
+
+pub const CONTEXT_URL: &str =
+    "https://pawelkat.github.io/vault-ontology/context/doorbell-v1.jsonld";
+pub const ID_PREFIX: &str = "https://pawelkat.github.io/vault-ontology/id/";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Mode {
+    Now,
+    At,
+    WhenAvailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum OnMiss {
+    Wait,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub mode: Mode,
+    pub at: Option<String>,
+    pub on_miss: Option<OnMiss>,
+    pub expires: Option<String>,
+    pub timeout: Option<String>,
+    pub callback: Option<String>,
+    pub approved: Option<bool>,
+    pub body: String,
+}
+
+impl Request {
+    pub fn callback_bot(&self) -> &str {
+        self.callback.as_deref().unwrap_or(self.from.as_str())
+    }
+}
+
+/// Fields we can still read when the document fails schema validation,
+/// so a bad request can be rejected without echoing its body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LooseRequest {
+    pub id: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub callback: Option<String>,
+}
+
+pub fn worker_snapshot(
+    worker_id: &str,
+    device_id: &str,
+    runner_kind: &str,
+    status: Option<&str>,
+) -> Value {
+    let mut doc = Map::new();
+    doc.insert("@context".into(), json!(CONTEXT_URL));
+    doc.insert("schemaVersion".into(), json!(1));
+    doc.insert(
+        "@id".into(),
+        json!(format!("{ID_PREFIX}worker-{worker_id}")),
+    );
+    doc.insert("@type".into(), json!("Worker"));
+    doc.insert("workerId".into(), json!(worker_id));
+    doc.insert(
+        "hostedOn".into(),
+        json!({
+            "@id": format!("{ID_PREFIX}{device_id}"),
+            "@type": "Device",
+            "deviceId": device_id,
+        }),
+    );
+    doc.insert("runnerKind".into(), json!(runner_kind));
+    if let Some(status) = status {
+        doc.insert("status".into(), json!(status));
+    }
+    Value::Object(doc)
+}
+
+pub fn callback_document(
+    request_id: &str,
+    worker_id: &str,
+    status: &str,
+    reason: Option<&str>,
+    ts: &str,
+) -> Value {
+    let mut doc = Map::new();
+    doc.insert("@context".into(), json!(CONTEXT_URL));
+    doc.insert("schemaVersion".into(), json!(1));
+    doc.insert(
+        "@id".into(),
+        json!(format!("{ID_PREFIX}callback-{}", slug_iri(request_id))),
+    );
+    doc.insert("@type".into(), json!("DoorbellCallback"));
+    doc.insert("id".into(), json!(request_id));
+    doc.insert("from".into(), json!(worker_id));
+    doc.insert("status".into(), json!(status));
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        doc.insert("reason".into(), json!(reason));
+    }
+    doc.insert("ts".into(), json!(ts));
+    Value::Object(doc)
+}
+
+fn slug_iri(id: &str) -> String {
+    let mut out = String::new();
+    for c in id.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("request");
+    }
+    if out.len() > 160 {
+        out.truncate(160);
+    }
+    out
+}
+
+pub fn parse_request(doc: &Value) -> Result<Request, String> {
+    let obj = doc.as_object().ok_or("request is not an object")?;
+    let id = required_string(obj, "id")?;
+    let from = required_string(obj, "from")?;
+    let to = required_string(obj, "to")?;
+    if !is_slug(&from) || !is_slug(&to) {
+        return Err("from or to is not a slug".into());
+    }
+    let mode = match obj.get("mode").and_then(Value::as_str) {
+        Some("Now") => Mode::Now,
+        Some("At") => Mode::At,
+        Some("WhenAvailable") => Mode::WhenAvailable,
+        _ => return Err("mode is missing".into()),
+    };
+    let on_miss = match obj.get("onMiss").and_then(Value::as_str) {
+        Some("Wait") => Some(OnMiss::Wait),
+        Some("Fail") => Some(OnMiss::Fail),
+        Some(_) => return Err("onMiss is not Wait or Fail".into()),
+        None => None,
+    };
+    let approved = match obj.get("approved") {
+        None => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => return Err("approved is not a boolean".into()),
+    };
+    let body = required_string(obj, "body")?;
+    if body.is_empty() {
+        return Err("body is empty".into());
+    }
+    Ok(Request {
+        id,
+        from,
+        to,
+        mode,
+        at: optional_string(obj, "at")?,
+        on_miss,
+        expires: optional_string(obj, "expires")?,
+        timeout: optional_string(obj, "timeout")?,
+        callback: optional_string(obj, "callback")?,
+        approved,
+        body,
+    })
+}
+
+fn required_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{key} is missing"))
+}
+
+fn optional_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} is empty or not a string")),
+    }
+}
+
+pub fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_omits_unknown_status_and_has_no_null() {
+        let doc = worker_snapshot("towerx-qwen", "towerx", "QwenProxy", Some("Idle"));
+        let text = serde_json::to_string(&doc).unwrap();
+        assert!(!text.contains("null"));
+        assert_eq!(doc["status"], "Idle");
+        assert!(doc.get("rpcKey").is_none());
+        let bare = worker_snapshot("towerx-qwen", "towerx", "QwenProxy", None);
+        assert!(bare.get("status").is_none());
+        assert!(!serde_json::to_string(&bare).unwrap().contains("null"));
+    }
+}
