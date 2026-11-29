@@ -12,7 +12,7 @@ use crate::model::{Mode, OnMiss, Request};
 
 /// A job may not hold the single worker slot longer than this.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Delivered this early, an `At` request is the registrar's to hold.
 const EARLY: Duration = Duration::from_secs(60);
 /// Delivered this late, `At` + `Fail` is a miss.
@@ -27,7 +27,8 @@ pub enum Plan {
     Error { reason: &'static str },
 }
 
-pub fn plan(req: &Request, now: OffsetDateTime) -> Plan {
+/// Decide the job. `default_timeout` applies when the request omits `timeout`.
+pub(crate) fn plan_for(req: &Request, now: OffsetDateTime, default_timeout: Duration) -> Plan {
     if req.body.len() > 32 * 1024 {
         return Plan::Error {
             reason: "body is too large",
@@ -35,22 +36,22 @@ pub fn plan(req: &Request, now: OffsetDateTime) -> Plan {
     }
     match req.mode {
         Mode::Now => Plan::Run {
-            timeout: job_timeout(req),
+            timeout: job_timeout(req, default_timeout),
         },
         Mode::WhenAvailable => {
             if expired(req, now) {
                 Plan::Expired
             } else {
                 Plan::Run {
-                    timeout: job_timeout(req),
+                    timeout: job_timeout(req, default_timeout),
                 }
             }
         }
-        Mode::At => plan_at(req, now),
+        Mode::At => plan_at(req, now, default_timeout),
     }
 }
 
-fn plan_at(req: &Request, now: OffsetDateTime) -> Plan {
+fn plan_at(req: &Request, now: OffsetDateTime, default_timeout: Duration) -> Plan {
     let Some(at_text) = req.at.as_deref() else {
         return Plan::Error {
             reason: "mode At is missing at",
@@ -74,25 +75,26 @@ fn plan_at(req: &Request, now: OffsetDateTime) -> Plan {
                     Plan::Expired
                 } else {
                     Plan::Run {
-                        timeout: job_timeout(req),
+                        timeout: job_timeout(req, default_timeout),
                     }
                 }
             }
         };
     }
     Plan::Run {
-        timeout: job_timeout(req),
+        timeout: job_timeout(req, default_timeout),
     }
 }
 
-fn job_timeout(req: &Request) -> Duration {
+fn job_timeout(req: &Request, default_timeout: Duration) -> Duration {
+    let default_timeout = default_timeout.min(MAX_TIMEOUT);
     let Some(text) = req.timeout.as_deref() else {
-        return DEFAULT_TIMEOUT;
+        return default_timeout;
     };
     match parse_xsd_duration(text) {
         Some(d) if d.is_zero() => Duration::from_secs(1),
         Some(d) => d.min(MAX_TIMEOUT),
-        None => DEFAULT_TIMEOUT,
+        None => default_timeout,
     }
 }
 
@@ -133,19 +135,23 @@ mod tests {
     #[test]
     fn now_runs_and_at_fail_misses_when_late() {
         let now = at("2026-11-29T12:00:00Z");
-        assert!(matches!(plan(&req(Mode::Now), now), Plan::Run { .. }));
+        assert!(matches!(decide(&req(Mode::Now), now), Plan::Run { .. }));
         let mut late = req(Mode::At);
         late.at = Some("2026-11-29T11:00:00Z".into());
         late.on_miss = Some(OnMiss::Fail);
-        assert_eq!(plan(&late, now), Plan::Offline);
+        assert_eq!(decide(&late, now), Plan::Offline);
         let mut early = req(Mode::At);
         early.at = Some("2026-11-29T15:00:00Z".into());
         early.on_miss = Some(OnMiss::Wait);
-        assert!(matches!(plan(&early, now), Plan::Rejected { .. }));
+        assert!(matches!(decide(&early, now), Plan::Rejected { .. }));
         let mut due = req(Mode::At);
         due.at = Some("2026-11-29T12:00:30Z".into());
         due.on_miss = Some(OnMiss::Fail);
-        assert!(matches!(plan(&due, now), Plan::Run { .. }));
+        assert!(matches!(decide(&due, now), Plan::Run { .. }));
+    }
+
+    fn decide(req: &Request, now: OffsetDateTime) -> Plan {
+        plan_for(req, now, DEFAULT_TIMEOUT)
     }
 
     #[test]
@@ -153,6 +159,6 @@ mod tests {
         let now = at("2026-11-29T12:00:00Z");
         let mut req = req(Mode::WhenAvailable);
         req.expires = Some("PT0S".into());
-        assert_eq!(plan(&req, now), Plan::Expired);
+        assert_eq!(decide(&req, now), Plan::Expired);
     }
 }

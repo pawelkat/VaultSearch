@@ -78,6 +78,10 @@ pub fn worker_snapshot(
         }),
     );
     doc.insert("runnerKind".into(), json!(runner_kind));
+    doc.insert(
+        "requestKey".into(),
+        json!(format!("vault/request/{worker_id}")),
+    );
     if let Some(status) = status {
         doc.insert("status".into(), json!(status));
     }
@@ -90,6 +94,7 @@ pub fn callback_document(
     status: &str,
     reason: Option<&str>,
     ts: &str,
+    result_ref: Option<&str>,
 ) -> Value {
     let mut doc = Map::new();
     doc.insert("@context".into(), json!(CONTEXT_URL));
@@ -104,6 +109,9 @@ pub fn callback_document(
     doc.insert("status".into(), json!(status));
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
         doc.insert("reason".into(), json!(reason));
+    }
+    if let Some(result_ref) = result_ref.filter(|r| !r.is_empty()) {
+        doc.insert("resultRef".into(), json!(result_ref));
     }
     doc.insert("ts".into(), json!(ts));
     Value::Object(doc)
@@ -204,6 +212,7 @@ mod tests {
         assert!(!text.contains("null"));
         assert_eq!(doc["status"], "Idle");
         assert!(doc.get("rpcKey").is_none());
+        assert_eq!(doc["requestKey"], "vault/request/towerx-qwen");
         let bare = worker_snapshot("towerx-qwen", "towerx", "QwenProxy", None);
         assert!(bare.get("status").is_none());
         assert!(!serde_json::to_string(&bare).unwrap().contains("null"));

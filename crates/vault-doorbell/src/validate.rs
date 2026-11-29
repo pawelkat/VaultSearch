@@ -92,11 +92,61 @@ mod tests {
         at["onMiss"] = json!("Fail");
         validate_request(&at).unwrap();
 
-        let callback =
-            callback_document("req-1", "towerx-qwen", "Done", None, "2026-11-29T12:00:00Z");
+        let callback = callback_document(
+            "req-1",
+            "towerx-qwen",
+            "Done",
+            None,
+            "2026-11-29T12:00:00Z",
+            None,
+        );
         validate_callback(&callback).unwrap();
         let mut bad = callback.clone();
         bad["status"] = json!("Queued");
         assert!(validate_callback(&bad).is_err());
+    }
+
+    #[test]
+    fn result_ref_is_only_on_done_or_error() {
+        let ok = "Agents/Results/2026-11/req-ok.md";
+        let ts = "2026-11-29T12:00:00Z";
+        let done = callback_document("req-ok", "towerx-qwen", "Done", None, ts, Some(ok));
+        validate_callback(&done).unwrap();
+        let err = callback_document(
+            "req-ok",
+            "towerx-qwen",
+            "Error",
+            Some("grok exited with an error"),
+            ts,
+            Some(ok),
+        );
+        validate_callback(&err).unwrap();
+        for status in ["Offline", "Timeout", "Expired", "Rejected"] {
+            let doc = callback_document("req-ok", "towerx-qwen", status, Some("no"), ts, Some(ok));
+            assert!(validate_callback(&doc).is_err(), "{status}");
+        }
+        let omitted = callback_document(
+            "req-ok",
+            "towerx-qwen",
+            "Rejected",
+            Some("sudo is not approved"),
+            ts,
+            None,
+        );
+        validate_callback(&omitted).unwrap();
+        assert!(omitted.get("resultRef").is_none());
+        let bad_path = callback_document(
+            "req-ok",
+            "towerx-qwen",
+            "Done",
+            None,
+            ts,
+            Some("Notes/x.md"),
+        );
+        assert!(validate_callback(&bad_path).is_err());
+        let grok = worker_snapshot("towerx-grok", "towerx", "GrokCli", Some("Idle"));
+        validate_worker(&grok).unwrap();
+        assert_eq!(grok["requestKey"], "vault/request/towerx-grok");
+        assert!(grok.get("rpcKey").is_none());
     }
 }

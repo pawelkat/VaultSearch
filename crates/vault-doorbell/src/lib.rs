@@ -11,37 +11,55 @@ mod keys;
 mod model;
 mod plan;
 mod policy;
+mod result;
 mod runner;
 mod validate;
 mod worker;
 
-pub use config::{config_path, load, Settings};
+pub use config::{config_path, load, Host, Settings};
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
+pub use result::{NoteWriter, SharedWriter};
 pub use runner::{RunError, Runner};
 pub use validate::{validate_callback, validate_request, validate_worker};
 pub use worker::{list_workers, put_request, spawn, wait_callback, Handle, WorkerSight};
 
+use std::sync::Arc;
+
 use vault_common::session::BoxError;
 use zenoh::Session;
 
-/// Start the worker when this host's doorbell config enables it.
-/// `Ok(None)` means the module is off. The returned handle owns the
-/// liveliness token; drop it to go offline.
-pub async fn start(session: &Session) -> Result<Option<Handle>, BoxError> {
-    match load()? {
-        None => {
-            tracing::debug!("doorbell module off");
-            Ok(None)
-        }
-        Some(settings) => {
-            let runner = Runner::QwenProxy {
-                base_url: settings.proxy_url.clone(),
-            };
-            tracing::info!(
-                worker = %settings.worker_id,
-                "doorbell module enabled"
-            );
-            Ok(Some(spawn(session.clone(), settings, runner).await?))
+/// Start the workers when this host's doorbell config enables them.
+/// `Ok(None)` means the module is off. Each handle owns one liveliness
+/// token; drop the vec to take every worker offline.
+///
+/// `VAULT_DOORBELL_ENABLE=1` starts the Qwen worker. `VAULT_DOORBELL_GROK_ENABLE=1`
+/// also starts the Grok worker on the same session. A Grok config problem
+/// is logged and does not stop the Qwen worker.
+pub async fn start(
+    session: &Session,
+    writer: SharedWriter,
+) -> Result<Option<Vec<Handle>>, BoxError> {
+    let Some(host) = load()? else {
+        tracing::debug!("doorbell module off");
+        return Ok(None);
+    };
+    if let Some(reason) = &host.grok_skip {
+        tracing::warn!("grok doorbell worker not started: {reason}");
+    }
+    let mut handles = Vec::new();
+    let qwen_runner = Runner::QwenProxy {
+        base_url: host.qwen.proxy_url.clone(),
+    };
+    handles.push(spawn(session.clone(), host.qwen, qwen_runner, Arc::clone(&writer)).await?);
+    if let Some(grok) = host.grok {
+        let runner = Runner::GrokCli {
+            bin: grok.bin,
+            workdir: grok.workdir,
+        };
+        match spawn(session.clone(), grok.settings, runner, writer).await {
+            Ok(handle) => handles.push(handle),
+            Err(err) => tracing::warn!("grok doorbell worker not started: {err}"),
         }
     }
+    Ok(Some(handles))
 }

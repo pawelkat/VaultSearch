@@ -11,6 +11,9 @@
     "deviceId": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#deviceId"
     },
+    "requestKey": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requestKey"
+    },
     "rpcKey": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#rpcKey"
     },
@@ -62,6 +65,9 @@
     },
     "reason": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#reason"
+    },
+    "resultRef": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#resultRef"
     },
     "ts": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#timestamp",

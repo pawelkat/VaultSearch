@@ -1,6 +1,7 @@
 //! A worker on a local Zenoh router accepts one request, ignores a resend,
 //! and refuses an unapproved privileged body before the runner sees it.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,8 +9,25 @@ use std::time::Duration;
 use serde_json::json;
 use vault_common::session::{client_config, router_config};
 use vault_doorbell::{
-    put_request, spawn, validate_worker, wait_callback, RunError, Runner, Settings, CONTEXT_URL,
+    put_request, spawn, validate_callback, validate_worker, wait_callback, NoteWriter, RunError,
+    Runner, Settings, CONTEXT_URL,
 };
+
+struct DirWriter(PathBuf);
+
+impl NoteWriter for DirWriter {
+    fn write_new(&self, rel: &str, bytes: &[u8], writer: &str) -> Result<(), String> {
+        if writer != "towerx-qwen" {
+            return Err("unexpected writer".into());
+        }
+        let path = self.0.join(rel);
+        if path.exists() {
+            return Err("result note already exists".into());
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())
+    }
+}
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -52,20 +70,25 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
         let calls = Arc::clone(&calls);
         move |_body, _timeout| {
             calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok::<(), RunError>(()) })
+            Box::pin(async { Ok::<String, RunError>("pong".into()) })
         }
     }));
     let worker_session = zenoh::open(client_config(&[format!("tcp/127.0.0.1:{port}")]).unwrap())
         .await
         .unwrap();
+    let vault = tmp.path().join("vault");
     let settings = Settings {
         worker_id: "towerx-qwen".into(),
         device_id: "towerx".into(),
         runner_kind: "QwenProxy".into(),
         proxy_url: "http://127.0.0.1:8082".into(),
         state_dir: tmp.path().to_path_buf(),
+        default_timeout: Duration::from_secs(180),
     };
-    let _worker = spawn(worker_session, settings, runner).await.unwrap();
+    let writer = Arc::new(DirWriter(vault.clone()));
+    let _worker = spawn(worker_session, settings, runner, writer)
+        .await
+        .unwrap();
 
     let client = zenoh::open(client_config(&[format!("tcp/127.0.0.1:{port}")]).unwrap())
         .await
@@ -89,6 +112,7 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
     assert_eq!(snapshot["status"], "Idle");
     assert_eq!(snapshot["workerId"], "towerx-qwen");
     assert_eq!(snapshot["runnerKind"], "QwenProxy");
+    assert_eq!(snapshot["requestKey"], "vault/request/towerx-qwen");
     assert!(snapshot.get("rpcKey").is_none());
 
     let waiter = {
@@ -109,8 +133,26 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
     assert_eq!(callback["from"], "towerx-qwen");
     assert_eq!(callback["@type"], "DoorbellCallback");
     assert!(callback.get("reason").is_none());
+    let result_ref = callback["resultRef"].as_str().unwrap().to_string();
+    assert!(result_ref.starts_with("Agents/Results/"));
+    assert!(result_ref.ends_with("/req-ok.md"));
+    validate_callback(&callback).unwrap();
+    let rendered = callback.to_string();
+    assert!(!rendered.contains("pong"), "{rendered}");
+    assert!(!rendered.contains("Reply with"), "{rendered}");
+    let note_path = vault.join(&result_ref);
+    let note = std::fs::read_to_string(&note_path).unwrap();
+    assert!(note.contains("worker: towerx-qwen\n"));
+    assert!(note.contains("status: Done\n"));
+    assert!(note.contains("body: |\n  Reply with the single word pong.\n"));
+    assert!(note.ends_with("pong\n"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let run_log = std::fs::read_to_string(tmp.path().join("towerx-qwen/runs/req-ok.json")).unwrap();
+    assert!(run_log.contains(&result_ref));
+    assert!(!run_log.contains("pong"));
+    assert!(!run_log.contains("Reply with"));
 
+    let before = std::fs::read(&note_path).unwrap();
     put_request(
         &client,
         &request("req-ok", "Reply with the single word pong.", None),
@@ -119,25 +161,48 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "duplicate id must not run");
+    assert_eq!(
+        std::fs::read(&note_path).unwrap(),
+        before,
+        "a resend must not replace the result note"
+    );
 
-    let blocked = {
-        let client = client.clone();
-        tokio::spawn(async move {
-            wait_callback(&client, "grok-bot", "req-sudo", Duration::from_secs(5)).await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    put_request(&client, &request("req-sudo", "sudo apt install git", None))
-        .await
-        .unwrap();
-    let callback = blocked.await.unwrap().unwrap();
-    assert_eq!(callback["status"], "Rejected");
-    assert_eq!(callback["reason"], "sudo is not approved");
+    reject(
+        &client,
+        "req-sudo",
+        "sudo apt install git",
+        "sudo is not approved",
+    )
+    .await;
+    reject(
+        &client,
+        "req-install",
+        "apt install git",
+        "install is not approved",
+    )
+    .await;
+    reject(
+        &client,
+        "req-delete",
+        "please delete the old note",
+        "delete is not approved",
+    )
+    .await;
+    reject(
+        &client,
+        "req-service",
+        "systemctl restart vault-events-agent",
+        "service change is not approved",
+    )
+    .await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "unapproved sudo must not run"
+        "unapproved sudo, install, delete, and service changes must not run"
     );
+    for id in ["req-sudo", "req-install", "req-delete", "req-service"] {
+        assert!(!vault_has(&vault, id), "{id} must not have a result note");
+    }
 
     let allowed = {
         let client = client.clone();
@@ -154,5 +219,39 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
     .unwrap();
     let callback = allowed.await.unwrap().unwrap();
     assert_eq!(callback["status"], "Done");
+    assert!(callback["resultRef"]
+        .as_str()
+        .unwrap()
+        .ends_with("/req-ok-sudo.md"));
+    assert!(callback.get("reason").is_none());
+    let rendered = callback.to_string();
+    assert!(!rendered.contains("pong"), "{rendered}");
+    assert!(!rendered.contains("apt install"), "{rendered}");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+async fn reject(client: &zenoh::Session, id: &str, body: &str, reason: &str) {
+    let waiter = {
+        let client = client.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            wait_callback(&client, "grok-bot", &id, Duration::from_secs(5)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    put_request(client, &request(id, body, None)).await.unwrap();
+    let callback = waiter.await.unwrap().unwrap();
+    assert_eq!(callback["status"], "Rejected", "{id}");
+    assert_eq!(callback["reason"], reason, "{id}");
+    assert!(callback.get("resultRef").is_none(), "{id} {callback}");
+    assert!(!callback.to_string().contains(body), "{id}");
+}
+
+fn vault_has(vault: &Path, id: &str) -> bool {
+    let Ok(months) = std::fs::read_dir(vault.join("Agents/Results")) else {
+        return false;
+    };
+    months
+        .flatten()
+        .any(|month| month.path().join(format!("{id}.md")).is_file())
 }
