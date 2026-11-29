@@ -316,6 +316,46 @@ State: `<state-dir>/agent-state.json` (last accepted stamp + mtime/size per
 path). It records the device and vault; the agent refuses a state file made
 for another device or vault.
 
+
+## Doorbell (worker + callback bridge)
+
+`vault-doorbell` is a library crate loaded by this binary. It is not a
+separate process or systemd unit. Both modules share the hub or agent
+Zenoh session.
+
+- **Worker** (`VAULT_DOORBELL_ENABLE=1` in `~/.config/vault-doorbell/config.env`):
+  liveliness on `vault/workers/<worker>`, requests on `vault/request/<worker>`,
+  terminal callbacks on `vault/callback/<bot>`. The request ingress key was
+  chosen on TowerX and is **not yet in the vault ontology**; the worker,
+  callback, and liveliness keys are. Template: `contrib/vault-doorbell.config.env.example`.
+- **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
+  for the box hub (the agent will also try to start it). A file lock on
+  `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.
+  It subscribes to `vault/callback/**`, validates each payload against the
+  bundled callback schema and local JSON-LD context (invalid payloads are
+  logged and dropped), dedupes by request `id`, and POSTs the callback JSON
+  to that bot's webhook. Failed posts and bots with no webhook are kept in
+  `~/.local/share/vault-doorbell/spool/` and retried with backoff.
+
+Webhook URLs and optional secrets live only in
+`~/.config/vault-doorbell/webhooks.env` (chmod 600; template:
+`contrib/vault-doorbell.webhooks.env.example`). They are never written to
+logs, the repo, or the vault. Key names come from the bot slug:
+`koder` → `KODER_URL` / `KODER_SECRET` / optional `KODER_HEADER`;
+`grok-bot` → `GROK_BOT_URL` / ….
+
+The POST body is the callback document (`id`, `from`, `status`, optional
+`reason`, `ts`; no request body), `Content-Type: application/json`. When a
+secret is set it is sent in `X-Webhook-Secret` unless `<BOT>_HEADER`
+overrides the name. If the header is `Authorization` and the secret has no
+space, the value is `Bearer <secret>`.
+
+To enable the bridge on the box, set `VAULT_DOORBELL_BRIDGE=1` in
+`~/.config/vault-doorbell/config.env`, add the bot webhook to
+`webhooks.env`, and restart the hub or agent (the watchdog will restart
+the process you stop). Do not replace the binary until this change is
+reviewed and merged.
+
 ## vault-searchd
 
 No code change needed. The agent writes through temp file + rename inside
