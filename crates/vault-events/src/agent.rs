@@ -23,7 +23,7 @@ use crate::ack::{self, TransferAck};
 use crate::blob::{self, OutgoingCache, TransferOpts, ZenohSource};
 use crate::claims;
 use crate::conflict::{self, Decision};
-use crate::event::{cause, now_ms, BlobInfo, ConflictInfo, NoteEvent, Stamp};
+use crate::event::{cause, now_ms, sha256_hex, BlobInfo, ConflictInfo, NoteEvent, Stamp};
 use crate::key;
 use crate::net;
 use crate::presence;
@@ -1254,6 +1254,77 @@ pub async fn catch_up(
     Ok(true)
 }
 
+/// Writes a new doorbell result note through the same claim path as
+/// `vault-events write --as <worker>`. Refuses an existing path.
+struct AgentNoteWriter {
+    vault: PathBuf,
+    claims: PathBuf,
+    max_bytes: u64,
+}
+
+impl vault_doorbell::NoteWriter for AgentNoteWriter {
+    fn write_new(&self, rel: &str, bytes: &[u8], writer: &str) -> Result<(), String> {
+        if !is_result_note(rel) || !is_synced_path(rel) {
+            return Err("result path is not a result note".into());
+        }
+        if !claims::valid_writer_name(writer) {
+            return Err("writer name is not allowed".into());
+        }
+        if bytes.len() as u64 > self.max_bytes {
+            return Err("result note is too large".into());
+        }
+        let fs = VaultFs::new(&self.vault, self.max_bytes);
+        let abs = fs.abs(rel).map_err(|e| e.to_string())?;
+        match std::fs::symlink_metadata(&abs) {
+            Ok(_) => return Err("result note already exists".into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("could not write the result note: {err}")),
+        }
+        let sha = sha256_hex(bytes);
+        claims::put(
+            &self.claims,
+            &claims::Claim {
+                path: rel.to_string(),
+                sha256: sha.clone(),
+                writer: writer.to_string(),
+                ts_ms: now_ms(),
+            },
+        )
+        .map_err(|err| format!("could not record the writer claim: {err}"))?;
+        if let Err(err) = fs.write_atomic(rel, bytes) {
+            let _ = claims::take(&self.claims, rel, Some(&sha), u64::MAX);
+            return Err(format!("could not write the result note: {err}"));
+        }
+        Ok(())
+    }
+}
+
+/// `Agents/Results/YYYY-MM/<id>.md`
+fn is_result_note(rel: &str) -> bool {
+    let mut parts = rel.split('/');
+    if parts.next() != Some("Agents") || parts.next() != Some("Results") {
+        return false;
+    }
+    let Some(month) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || !name.ends_with(".md") || name == ".md" {
+        return false;
+    }
+    let Some((year, mon)) = month.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && matches!(
+            mon,
+            "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12"
+        )
+}
+
 /// Run the agent until `shutdown` flips to `true` (or forever).
 pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), net::BoxError> {
     let vault = opts
@@ -1335,7 +1406,13 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     };
     // Doorbell workers share this session. Disabled unless the host config
     // sets VAULT_DOORBELL_ENABLE=1. A doorbell failure must not stop sync.
-    let _doorbell = match vault_doorbell::start(&session).await {
+    // Result notes are claimed as the worker id, then written into the vault.
+    let doorbell_writer: vault_doorbell::SharedWriter = Arc::new(AgentNoteWriter {
+        vault: vault.clone(),
+        claims: claims::claims_dir(&opts.state_dir),
+        max_bytes: opts.max_bytes,
+    });
+    let _doorbell = match vault_doorbell::start(&session, doorbell_writer).await {
         Ok(handle) => handle,
         Err(e) => {
             tracing::warn!("doorbell module not started: {e}");
@@ -1703,6 +1780,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vault_doorbell::NoteWriter;
 
     fn core(dir: &Path, dev: &str) -> AgentCore {
         AgentCore::new(
@@ -2252,6 +2330,50 @@ mod tests {
         assert_eq!(catchup_backoff(4, normal), Duration::from_secs(30));
         assert_eq!(catchup_backoff(5, normal), normal);
         assert_eq!(catchup_backoff(0, normal), normal);
+    }
+
+    #[test]
+    fn doorbell_writer_refuses_to_replace_a_result_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let claims_dir = tmp.path().join("claims");
+        std::fs::create_dir_all(&vault).unwrap();
+        let writer = AgentNoteWriter {
+            vault: vault.clone(),
+            claims: claims_dir.clone(),
+            max_bytes: 1 << 20,
+        };
+        let rel = "Agents/Results/2026-11/pong-20261130-1200.md";
+        writer
+            .write_new(rel, b"---\nid: a\n---\n\npong\n", "towerx-qwen")
+            .unwrap();
+        let err = writer.write_new(rel, b"other", "towerx-qwen").unwrap_err();
+        assert_eq!(err, "result note already exists");
+        let text = std::fs::read_to_string(vault.join(rel)).unwrap();
+        assert!(text.contains("pong"));
+        assert!(!text.contains("other"));
+        assert_eq!(
+            claims::peek(&claims_dir, rel).unwrap().writer,
+            "towerx-qwen"
+        );
+        assert!(writer
+            .write_new("Notes/x.md", b"no", "towerx-qwen")
+            .is_err());
+        assert!(writer
+            .write_new("Agents/Results/2026-11/other.md", b"x", "has space")
+            .is_err());
+        assert!(!vault.join("Agents/Results/2026-11/other.md").exists());
+
+        let file_vault = tmp.path().join("not-a-dir");
+        std::fs::write(&file_vault, b"x").unwrap();
+        let broken = AgentNoteWriter {
+            vault: file_vault,
+            claims: claims_dir.clone(),
+            max_bytes: 1 << 20,
+        };
+        let rel2 = "Agents/Results/2026-11/fail-20261130-1201.md";
+        assert!(broken.write_new(rel2, b"hi", "towerx-grok").is_err());
+        assert!(claims::peek(&claims_dir, rel2).is_none());
     }
 
     #[test]

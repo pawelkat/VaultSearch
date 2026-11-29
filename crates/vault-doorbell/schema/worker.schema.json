@@ -82,6 +82,11 @@
       "type": "string",
       "pattern": "^vault/rpc/[a-z0-9]+(-[a-z0-9]+)*$",
       "description": "Optional fast-path queryable."
+    },
+    "requestKey": {
+      "type": "string",
+      "pattern": "^vault/request/[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "Request ingress vault/request/<workerId>. Optional on the snapshot; the protocol key is always that pattern."
     }
   }
 }

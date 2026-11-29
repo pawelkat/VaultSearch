@@ -226,6 +226,7 @@ mod tests {
             "Done",
             None,
             "2026-11-29T21:00:00Z",
+            None,
         );
         let body = serde_json::to_vec(&doc).unwrap();
         assert_eq!(

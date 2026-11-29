@@ -19,8 +19,9 @@ use crate::keys::{callback_key, is_slug, request_key, safe_file_stem, worker_key
 use crate::model::{
     callback_document, now_rfc3339, parse_request, worker_snapshot, LooseRequest, Mode, Request,
 };
-use crate::plan::{plan, Plan};
+use crate::plan::{plan_for, Plan};
 use crate::policy::runner_allowed;
+use crate::result::{render_note, result_rel, SharedWriter};
 use crate::runner::{RunError, Runner};
 use crate::validate::{validate_callback, validate_request, validate_worker};
 use vault_common::session::BoxError;
@@ -29,6 +30,7 @@ struct Live {
     settings: Settings,
     /// `Idle` or `Busy`. Quiet hours are not configured on this worker.
     status: Mutex<String>,
+    writer: SharedWriter,
 }
 
 /// Keeps the liveliness token and the tasks alive. Dropping it takes the
@@ -50,10 +52,12 @@ pub async fn spawn(
     session: Session,
     settings: Settings,
     runner: Runner,
+    writer: SharedWriter,
 ) -> Result<Handle, BoxError> {
     let live = Arc::new(Live {
         settings,
         status: Mutex::new("Idle".into()),
+        writer,
     });
     let initial = snapshot_value(&live);
     validate_worker(&initial).map_err(|e| format!("worker snapshot is invalid: {e}"))?;
@@ -123,7 +127,7 @@ pub async fn spawn(
 
     tracing::info!(
         worker = %live.settings.worker_id,
-        proxy = %live.settings.proxy_url,
+        runner = %live.settings.runner_kind,
         "doorbell worker is online"
     );
     Ok(Handle {
@@ -161,7 +165,7 @@ async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: 
         );
         return;
     }
-    match claim_seen(&live.settings.state_dir, &req.id) {
+    match claim_seen(&live.settings.state_dir, &live.settings.worker_id, &req.id) {
         Ok(false) => {
             tracing::info!(id = %req.id, "doorbell ignoring a duplicate request");
             return;
@@ -173,6 +177,7 @@ async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: 
                 &req,
                 "Error",
                 Some("could not record the request id"),
+                None,
                 None,
             )
             .await;
@@ -188,6 +193,7 @@ async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: 
         outcome.status,
         outcome.reason,
         outcome.proxy_note,
+        outcome.result_ref.as_deref(),
     )
     .await;
 }
@@ -196,18 +202,24 @@ struct Outcome {
     status: &'static str,
     reason: Option<&'static str>,
     proxy_note: Option<&'static str>,
+    result_ref: Option<String>,
+}
+
+fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
+    Outcome {
+        status,
+        reason,
+        proxy_note: None,
+        result_ref: None,
+    }
 }
 
 async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request) -> Outcome {
     if let Err(kind) = runner_allowed(&req.body, req.approved) {
-        return Outcome {
-            status: "Rejected",
-            reason: Some(kind.reason()),
-            proxy_note: None,
-        };
+        return bare("Rejected", Some(kind.reason()));
     }
     let now = time::OffsetDateTime::now_utc();
-    match plan(req, now) {
+    match plan_for(req, now, live.settings.default_timeout) {
         Plan::Run { timeout } => {
             set_status(live, "Busy");
             if let Err(err) = publish_snapshot(session, live).await {
@@ -219,43 +231,69 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                 tracing::warn!("doorbell idle snapshot was not published: {err}");
             }
             match result {
-                Ok(()) => Outcome {
-                    status: "Done",
-                    reason: None,
-                    proxy_note: Some("ok"),
-                },
-                Err(RunError::Timeout) => Outcome {
-                    status: "Timeout",
-                    reason: Some("the job exceeded its timeout"),
-                    proxy_note: None,
-                },
-                Err(RunError::Failed(reason)) => Outcome {
-                    status: "Error",
-                    reason: Some(reason),
-                    proxy_note: None,
-                },
+                Ok(text) if !text.is_empty() => store(live, req, "Done", &text, Some("ok")),
+                Ok(_) => bare("Error", Some("the runner returned no message")),
+                Err(RunError::Timeout) => bare("Timeout", Some("the job exceeded its timeout")),
+                Err(RunError::Partial { reason, text }) if !text.is_empty() => {
+                    let outcome = store(live, req, "Error", &text, None);
+                    if outcome.result_ref.is_some() {
+                        outcome.with_reason(reason)
+                    } else {
+                        outcome
+                    }
+                }
+                Err(RunError::Partial { reason, .. }) | Err(RunError::Failed(reason)) => {
+                    bare("Error", Some(reason))
+                }
             }
         }
-        Plan::Rejected { reason } => Outcome {
-            status: "Rejected",
-            reason: Some(reason),
-            proxy_note: None,
+        Plan::Rejected { reason } => bare("Rejected", Some(reason)),
+        Plan::Offline => bare("Offline", Some("the scheduled time was missed")),
+        Plan::Expired => bare("Expired", Some("the request had expired")),
+        Plan::Error { reason } => bare("Error", Some(reason)),
+    }
+}
+
+fn store(
+    live: &Live,
+    req: &Request,
+    status: &'static str,
+    answer: &str,
+    proxy_note: Option<&'static str>,
+) -> Outcome {
+    let now = time::OffsetDateTime::now_utc();
+    let rel = match result_rel(&req.id, now) {
+        Ok(rel) => rel,
+        Err(_) => return bare("Error", Some("request id is not a safe file name")),
+    };
+    let note = render_note(
+        req,
+        &live.settings.worker_id,
+        status,
+        &now_rfc3339(),
+        answer,
+    );
+    match live
+        .writer
+        .write_new(&rel, note.as_bytes(), &live.settings.worker_id)
+    {
+        Ok(()) => Outcome {
+            status,
+            reason: None,
+            proxy_note,
+            result_ref: Some(rel),
         },
-        Plan::Offline => Outcome {
-            status: "Offline",
-            reason: Some("the scheduled time was missed"),
-            proxy_note: None,
-        },
-        Plan::Expired => Outcome {
-            status: "Expired",
-            reason: Some("the request had expired"),
-            proxy_note: None,
-        },
-        Plan::Error { reason } => Outcome {
-            status: "Error",
-            reason: Some(reason),
-            proxy_note: None,
-        },
+        Err(err) if err == "result note already exists" => {
+            bare("Error", Some("result note already exists"))
+        }
+        Err(_) => bare("Error", Some("could not write the result note")),
+    }
+}
+
+impl Outcome {
+    fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
     }
 }
 
@@ -266,8 +304,9 @@ async fn finish(
     status: &str,
     reason: Option<&str>,
     proxy_note: Option<&str>,
+    result_ref: Option<&str>,
 ) {
-    write_run_log(live, req, status, proxy_note);
+    write_run_log(live, req, status, proxy_note, result_ref);
     publish_callback(
         session,
         &live.settings.worker_id,
@@ -275,6 +314,7 @@ async fn finish(
         req.callback_bot(),
         status,
         reason,
+        result_ref,
     )
     .await;
 }
@@ -305,6 +345,7 @@ async fn reject_loose(session: &Session, live: &Live, doc: &Value, reason: &str)
         bot,
         "Rejected",
         Some(reason),
+        None,
     )
     .await;
 }
@@ -316,12 +357,20 @@ async fn publish_callback(
     bot: &str,
     status: &str,
     reason: Option<&str>,
+    result_ref: Option<&str>,
 ) {
     if !is_slug(bot) {
         tracing::warn!(id = %request_id, "doorbell callback bot is not a slug");
         return;
     }
-    let doc = callback_document(request_id, worker_id, status, reason, &now_rfc3339());
+    let doc = callback_document(
+        request_id,
+        worker_id,
+        status,
+        reason,
+        &now_rfc3339(),
+        result_ref,
+    );
     if let Err(err) = validate_callback(&doc) {
         tracing::error!(id = %request_id, "refusing an invalid callback: {err}");
         return;
@@ -372,8 +421,8 @@ async fn publish_snapshot(session: &Session, live: &Live) -> Result<(), BoxError
     Ok(())
 }
 
-fn claim_seen(dir: &Path, id: &str) -> Result<bool, ()> {
-    let seen = dir.join("seen");
+fn claim_seen(dir: &Path, worker_id: &str, id: &str) -> Result<bool, ()> {
+    let seen = dir.join(worker_id).join("seen");
     fs::create_dir_all(&seen).map_err(|_| ())?;
     match fs::OpenOptions::new()
         .write(true)
@@ -386,8 +435,18 @@ fn claim_seen(dir: &Path, id: &str) -> Result<bool, ()> {
     }
 }
 
-fn write_run_log(live: &Live, req: &Request, status: &str, proxy_note: Option<&str>) {
-    let runs = live.settings.state_dir.join("runs");
+fn write_run_log(
+    live: &Live,
+    req: &Request,
+    status: &str,
+    proxy_note: Option<&str>,
+    result_ref: Option<&str>,
+) {
+    let runs = live
+        .settings
+        .state_dir
+        .join(&live.settings.worker_id)
+        .join("runs");
     if fs::create_dir_all(&runs).is_err() {
         return;
     }
@@ -401,6 +460,9 @@ fn write_run_log(live: &Live, req: &Request, status: &str, proxy_note: Option<&s
     });
     if let Some(note) = proxy_note {
         doc["proxy"] = json!(note);
+    }
+    if let Some(path) = result_ref {
+        doc["resultRef"] = json!(path);
     }
     let _ = fs::write(
         runs.join(format!("{}.json", safe_file_stem(&req.id))),

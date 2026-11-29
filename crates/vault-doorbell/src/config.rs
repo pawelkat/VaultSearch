@@ -13,7 +13,9 @@ use vault_common::config::{load_env_file, merged};
 use vault_common::session::BoxError;
 
 use crate::keys::is_slug;
+use crate::plan::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
 
+/// One worker. `proxy_url` is the Qwen chat proxy. It is empty for Grok.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub worker_id: String,
@@ -21,6 +23,8 @@ pub struct Settings {
     pub runner_kind: String,
     pub proxy_url: String,
     pub state_dir: PathBuf,
+    /// Used when the request omits `timeout`. Capped at [`MAX_TIMEOUT`].
+    pub default_timeout: Duration,
 }
 
 /// Callback-bridge settings. Webhook URLs stay in `webhooks.env`, not here.
@@ -66,16 +70,63 @@ impl BridgeSettings {
     }
 }
 
-pub fn load() -> Result<Option<Settings>, BoxError> {
-    let file = load_config_file()?;
-    let enable = merged(&file, "VAULT_DOORBELL_ENABLE").unwrap_or_else(|| "0".into());
+/// Qwen is required when the module is on. Grok is optional.
+#[derive(Debug, Clone)]
+pub struct Host {
+    pub qwen: Settings,
+    pub grok: Option<GrokWorker>,
+    /// Grok was requested but not configured well enough to start.
+    /// The Qwen worker still starts.
+    pub grok_skip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrokWorker {
+    pub settings: Settings,
+    pub bin: String,
+    pub workdir: String,
+}
+
+const KEYS: &[&str] = &[
+    "VAULT_DOORBELL_ENABLE",
+    "VAULT_DOORBELL_WORKER",
+    "VAULT_DOORBELL_DEVICE",
+    "VAULT_DOORBELL_RUNNER",
+    "VAULT_DOORBELL_PROXY",
+    "VAULT_DOORBELL_STATE_DIR",
+    "VAULT_DOORBELL_GROK_ENABLE",
+    "VAULT_DOORBELL_GROK_WORKER",
+    "VAULT_DOORBELL_GROK_WORKDIR",
+    "VAULT_DOORBELL_GROK_BIN",
+    "VAULT_DOORBELL_GROK_TIMEOUT_SECS",
+];
+
+pub fn load() -> Result<Option<Host>, BoxError> {
+    let path = config_path();
+    let file = load_env_file(&path)?;
+    let mut resolved = BTreeMap::new();
+    for key in KEYS {
+        if let Some(value) = merged(&file, key) {
+            resolved.insert((*key).to_string(), value);
+        }
+    }
+    host_from(&resolved)
+}
+
+/// Build the host from an already-resolved key map. Does not read the
+/// process environment, so tests can pass a map directly.
+pub fn host_from(file: &BTreeMap<String, String>) -> Result<Option<Host>, BoxError> {
+    let enable = file
+        .get("VAULT_DOORBELL_ENABLE")
+        .map(String::as_str)
+        .unwrap_or("0");
     if enable != "1" {
         return Ok(None);
     }
-    let worker_id = required(&file, "VAULT_DOORBELL_WORKER")?;
-    let device_id = required(&file, "VAULT_DOORBELL_DEVICE")?;
-    let runner_kind = required(&file, "VAULT_DOORBELL_RUNNER")?;
-    let proxy_url = required(&file, "VAULT_DOORBELL_PROXY")?;
+    let worker_id = required(file, "VAULT_DOORBELL_WORKER")?;
+    let device_id = required(file, "VAULT_DOORBELL_DEVICE")?;
+    let runner_kind = required(file, "VAULT_DOORBELL_RUNNER")?;
+    let proxy_url = required(file, "VAULT_DOORBELL_PROXY")?;
     if !is_slug(&worker_id) {
         return Err(format!("VAULT_DOORBELL_WORKER {worker_id:?} is not a slug").into());
     }
@@ -85,13 +136,102 @@ pub fn load() -> Result<Option<Settings>, BoxError> {
     if runner_kind != "QwenProxy" {
         return Err(format!("runner {runner_kind} is not implemented").into());
     }
-    Ok(Some(Settings {
-        worker_id,
-        device_id,
+    let state_dir = file
+        .get("VAULT_DOORBELL_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/share/vault-doorbell"));
+    let qwen = Settings {
+        worker_id: worker_id.clone(),
+        device_id: device_id.clone(),
         runner_kind,
         proxy_url,
-        state_dir: state_dir(&file),
+        state_dir: state_dir.clone(),
+        default_timeout: DEFAULT_TIMEOUT,
+    };
+    let (grok, grok_skip) = grok_worker(file, &device_id, &worker_id, &state_dir);
+    Ok(Some(Host {
+        qwen,
+        grok,
+        grok_skip,
     }))
+}
+
+fn grok_worker(
+    file: &BTreeMap<String, String>,
+    device_id: &str,
+    qwen_id: &str,
+    state_dir: &std::path::Path,
+) -> (Option<GrokWorker>, Option<String>) {
+    if file.get("VAULT_DOORBELL_GROK_ENABLE").map(String::as_str) != Some("1") {
+        return (None, None);
+    }
+    let worker_id = file
+        .get("VAULT_DOORBELL_GROK_WORKER")
+        .cloned()
+        .unwrap_or_else(|| "towerx-grok".into());
+    if !is_slug(&worker_id) {
+        return (
+            None,
+            Some(format!(
+                "VAULT_DOORBELL_GROK_WORKER {worker_id:?} is not a slug"
+            )),
+        );
+    }
+    if worker_id == qwen_id {
+        return (
+            None,
+            Some("grok worker id matches the qwen worker id".into()),
+        );
+    }
+    let Some(workdir) = file.get("VAULT_DOORBELL_GROK_WORKDIR").cloned() else {
+        return (None, Some("VAULT_DOORBELL_GROK_WORKDIR is required".into()));
+    };
+    let bin = file
+        .get("VAULT_DOORBELL_GROK_BIN")
+        .cloned()
+        .unwrap_or_else(|| home().join(".grok/bin/grok").to_string_lossy().into_owned());
+    let default_timeout = match file.get("VAULT_DOORBELL_GROK_TIMEOUT_SECS") {
+        None => DEFAULT_TIMEOUT,
+        Some(text) => match parse_timeout(text) {
+            Ok(timeout) => timeout,
+            Err(err) => return (None, Some(err)),
+        },
+    };
+    (
+        Some(GrokWorker {
+            settings: Settings {
+                worker_id,
+                device_id: device_id.to_string(),
+                runner_kind: "GrokCli".into(),
+                proxy_url: String::new(),
+                state_dir: state_dir.to_path_buf(),
+                default_timeout,
+            },
+            bin,
+            workdir,
+        }),
+        None,
+    )
+}
+
+fn parse_timeout(text: &str) -> Result<Duration, String> {
+    let secs: u64 = text
+        .parse()
+        .map_err(|_| "VAULT_DOORBELL_GROK_TIMEOUT_SECS is not a number".to_string())?;
+    let cap = MAX_TIMEOUT.as_secs();
+    if !(1..=cap).contains(&secs) {
+        return Err(format!(
+            "VAULT_DOORBELL_GROK_TIMEOUT_SECS must be 1..={cap}"
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn required(file: &BTreeMap<String, String>, key: &str) -> Result<String, BoxError> {
+    file.get(key)
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{key} is required when the doorbell is enabled").into())
 }
 
 pub fn load_bridge() -> Result<Option<BridgeSettings>, BoxError> {
@@ -116,11 +256,6 @@ fn state_dir(file: &BTreeMap<String, String>) -> PathBuf {
         .unwrap_or_else(|| home().join(".local/share/vault-doorbell"))
 }
 
-fn required(file: &BTreeMap<String, String>, key: &str) -> Result<String, BoxError> {
-    merged(file, key)
-        .ok_or_else(|| format!("{key} is required when the doorbell is enabled").into())
-}
-
 pub fn config_path() -> PathBuf {
     std::env::var_os("VAULT_DOORBELL_CONFIG")
         .map(PathBuf::from)
@@ -137,4 +272,68 @@ pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qwen_map() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("VAULT_DOORBELL_ENABLE".into(), "1".into()),
+            ("VAULT_DOORBELL_WORKER".into(), "towerx-qwen".into()),
+            ("VAULT_DOORBELL_DEVICE".into(), "towerx".into()),
+            ("VAULT_DOORBELL_RUNNER".into(), "QwenProxy".into()),
+            (
+                "VAULT_DOORBELL_PROXY".into(),
+                "http://127.0.0.1:8082".into(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn qwen_keys_alone_start_only_qwen() {
+        let host = host_from(&qwen_map()).unwrap().unwrap();
+        assert_eq!(host.qwen.worker_id, "towerx-qwen");
+        assert_eq!(host.qwen.runner_kind, "QwenProxy");
+        assert!(host.grok.is_none());
+        assert!(host.grok_skip.is_none());
+        assert_eq!(host.qwen.default_timeout, Duration::from_secs(180));
+    }
+
+    #[test]
+    fn disabled_module_is_off() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_ENABLE".into(), "0".into());
+        assert!(host_from(&map).unwrap().is_none());
+    }
+
+    #[test]
+    fn grok_is_additive_and_a_bad_grok_key_keeps_qwen() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert("VAULT_DOORBELL_GROK_WORKER".into(), "towerx-grok".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        map.insert("VAULT_DOORBELL_GROK_BIN".into(), "/usr/bin/grok".into());
+        map.insert("VAULT_DOORBELL_GROK_TIMEOUT_SECS".into(), "90".into());
+        let host = host_from(&map).unwrap().unwrap();
+        let grok = host.grok.unwrap();
+        assert_eq!(grok.settings.worker_id, "towerx-grok");
+        assert_eq!(grok.settings.runner_kind, "GrokCli");
+        assert_eq!(grok.settings.device_id, "towerx");
+        assert_eq!(grok.bin, "/usr/bin/grok");
+        assert_eq!(grok.workdir, "/tmp/grok-work");
+        assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
+        assert!(grok.settings.proxy_url.is_empty());
+        assert!(host.grok_skip.is_none());
+
+        map.remove("VAULT_DOORBELL_GROK_WORKDIR");
+        let host = host_from(&map).unwrap().unwrap();
+        assert!(host.grok.is_none());
+        assert_eq!(host.qwen.worker_id, "towerx-qwen");
+        assert!(host.grok_skip.unwrap().contains("WORKDIR"));
+    }
 }

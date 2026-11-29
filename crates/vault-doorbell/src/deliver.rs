@@ -219,7 +219,14 @@ mod tests {
     }
 
     fn payload(id: &str) -> Value {
-        callback_document(id, "towerx-qwen", "Done", None, "2026-11-29T21:00:00Z")
+        callback_document(
+            id,
+            "towerx-qwen",
+            "Done",
+            None,
+            "2026-11-29T21:00:00Z",
+            None,
+        )
     }
 
     #[test]

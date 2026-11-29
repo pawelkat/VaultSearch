@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let status = std::env::var("VAULT_DOORBELL_STATUS").unwrap_or_else(|_| "Done".into());
     let ts =
         time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?;
-    let doc = callback_document(&id, &from, &status, None, &ts);
+    let doc = callback_document(&id, &from, &status, None, &ts, None);
     validate_callback(&doc).map_err(|e| format!("callback is invalid: {e}"))?;
     let key = format!("vault/callback/{bot}");
     let session = zenoh::open(client_config(&[connect])?).await?;

@@ -11,11 +11,19 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub type BoxFut = Pin<Box<dyn Future<Output = Result<(), RunError>> + Send>>;
+pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>;
 
 #[derive(Clone)]
 pub enum Runner {
-    QwenProxy { base_url: String },
+    QwenProxy {
+        base_url: String,
+    },
+    /// `grok` single-turn. The prompt is a temp file, not an argv, so it
+    /// does not show up in the process list.
+    GrokCli {
+        bin: String,
+        workdir: String,
+    },
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
 }
 
@@ -24,15 +32,29 @@ pub enum RunError {
     Timeout,
     /// Safe to put in a callback reason. Never includes the request body.
     Failed(&'static str),
+    /// The run failed and still produced answer text.
+    Partial {
+        reason: &'static str,
+        text: String,
+    },
 }
 
 impl Runner {
-    pub async fn run(&self, body: &str, timeout: Duration) -> Result<(), RunError> {
+    pub async fn run(&self, body: &str, timeout: Duration) -> Result<String, RunError> {
         match self {
             Runner::QwenProxy { base_url } => {
                 let base_url = base_url.clone();
                 let body = body.to_string();
                 match tokio::time::timeout(timeout, qwen_proxy(&base_url, &body)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(RunError::Timeout),
+                }
+            }
+            Runner::GrokCli { bin, workdir } => {
+                let bin = bin.clone();
+                let workdir = workdir.clone();
+                let body = body.to_string();
+                match tokio::time::timeout(timeout, grok_cli(&bin, &workdir, &body)).await {
                     Ok(result) => result,
                     Err(_) => Err(RunError::Timeout),
                 }
@@ -47,7 +69,7 @@ impl Runner {
     }
 }
 
-async fn qwen_proxy(base_url: &str, body: &str) -> Result<(), RunError> {
+async fn qwen_proxy(base_url: &str, body: &str) -> Result<String, RunError> {
     let (host, port) = loopback(base_url)?;
     let payload = serde_json::json!({
         "messages": [{"role": "user", "content": body}],
@@ -87,18 +109,131 @@ async fn qwen_proxy(base_url: &str, body: &str) -> Result<(), RunError> {
     }
     let text = String::from_utf8_lossy(&buf);
     let (status, raw_body) = split_http(&text)?;
-    if !(200..300).contains(&status) {
-        return Err(RunError::Failed("chat proxy returned an error status"));
-    }
-    let doc: Value = serde_json::from_str(raw_body)
-        .map_err(|_| RunError::Failed("chat proxy returned non-JSON"))?;
+    let doc: Value = match serde_json::from_str(raw_body) {
+        Ok(doc) => doc,
+        Err(_) if !(200..300).contains(&status) => {
+            return Err(RunError::Failed("chat proxy returned an error status"));
+        }
+        Err(_) => return Err(RunError::Failed("chat proxy returned non-JSON")),
+    };
     let content = doc
         .pointer("/choices/0/message/content")
-        .ok_or(RunError::Failed("chat proxy returned no message"))?;
-    if content.as_str().is_some() {
-        Ok(())
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match (status, content) {
+        (code, Some(text)) if (200..300).contains(&code) && !text.is_empty() => Ok(text),
+        (code, Some(text)) if !(200..300).contains(&code) && !text.is_empty() => {
+            Err(RunError::Partial {
+                reason: "chat proxy returned an error status",
+                text,
+            })
+        }
+        _ if !(200..300).contains(&status) => {
+            Err(RunError::Failed("chat proxy returned an error status"))
+        }
+        _ => Err(RunError::Failed("chat proxy returned no message")),
+    }
+}
+
+async fn grok_cli(bin: &str, workdir: &str, body: &str) -> Result<String, RunError> {
+    let dir = std::path::Path::new(workdir);
+    if !dir.is_dir() {
+        return Err(RunError::Failed("grok workdir is not a directory"));
+    }
+    let path = std::env::temp_dir().join(format!(
+        "vault-doorbell-{}-{}.txt",
+        std::process::id(),
+        now_nonce()
+    ));
+    std::fs::write(&path, body).map_err(|_| RunError::Failed("could not write the grok prompt"))?;
+    let result = grok_cli_file(bin, dir, &path).await;
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+fn now_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+async fn grok_cli_file(
+    bin: &str,
+    workdir: &std::path::Path,
+    prompt: &std::path::Path,
+) -> Result<String, RunError> {
+    let mut child = tokio::process::Command::new(bin)
+        .current_dir(workdir)
+        .arg("--cwd")
+        .arg(workdir)
+        .arg("--output-format")
+        .arg("plain")
+        .arg("--no-alt-screen")
+        .arg("--permission-mode")
+        .arg("default")
+        .arg("--no-memory")
+        .arg("--max-turns")
+        .arg("1")
+        .arg("--prompt-file")
+        .arg(prompt)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| RunError::Failed("could not start grok"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(RunError::Failed("could not read grok output"))?;
+    let mut stderr = child.stderr.take();
+    let drain = tokio::spawn(async move {
+        if let Some(err) = stderr.as_mut() {
+            let mut sink = [0u8; 4096];
+            let mut total = 0usize;
+            loop {
+                let n = tokio::io::AsyncReadExt::read(err, &mut sink)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 || total > 65_536 {
+                    break;
+                }
+                total += n;
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut tmp)
+            .await
+            .map_err(|_| RunError::Failed("could not read grok output"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > 1_048_576 {
+            drain.abort();
+            return Err(RunError::Failed("grok output is too large"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| RunError::Failed("could not wait for grok"))?;
+    drain.abort();
+    let text = String::from_utf8_lossy(&buf).trim().to_string();
+    if status.success() && !text.is_empty() {
+        Ok(text)
+    } else if !text.is_empty() {
+        Err(RunError::Partial {
+            reason: "grok exited with an error",
+            text,
+        })
+    } else if status.success() {
+        Err(RunError::Failed("grok returned no message"))
     } else {
-        Err(RunError::Failed("chat proxy returned no message"))
+        Err(RunError::Failed("grok exited with an error"))
     }
 }
 
@@ -153,5 +288,106 @@ mod tests {
         let (status, body) = split_http(raw).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, "{}");
+    }
+
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn grok_reads_the_prompt_file_and_not_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let bin = script(
+            dir.path(),
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprev=\nfile=\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--prompt-file\" ]; then file=$a; fi\n  prev=$a\ndone\nprintf '%s' \" $* \" | grep -q ' --permission-mode default ' || exit 2\nprintf '%s' \" $* \" | grep -q ' --always-approve ' && exit 3\nprintf '%s' \" $* \" | grep -q ' bypassPermissions ' && exit 4\ncat \"$file\"\nexit 0\n",
+                log.display()
+            ),
+        );
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let result = grok_cli(
+            bin.to_str().unwrap(),
+            work.to_str().unwrap(),
+            "Who is Simon?",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "Who is Simon?");
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.contains("--permission-mode\ndefault\n"), "{args}");
+        assert!(args.contains("--max-turns\n1\n"), "{args}");
+        assert!(args.contains("--no-memory\n"), "{args}");
+        assert!(args.contains("--prompt-file\n"), "{args}");
+        assert!(!args.contains("Who is Simon?"), "{args}");
+        assert!(!args.contains("--always-approve"), "{args}");
+        let mut prev = "";
+        let mut prompt = None;
+        for line in args.lines() {
+            if prev == "--prompt-file" {
+                prompt = Some(line.to_string());
+            }
+            prev = line;
+        }
+        let prompt = prompt.expect("prompt file arg");
+        assert!(
+            !std::path::Path::new(&prompt).exists(),
+            "prompt file removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_partial_timeout_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let partial = script(
+            dir.path(),
+            "partial",
+            "#!/bin/sh\necho 'partial answer'\nexit 1\n",
+        );
+        let err = grok_cli(partial.to_str().unwrap(), work.to_str().unwrap(), "ping")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RunError::Partial {
+                reason: "grok exited with an error",
+                text: "partial answer".into(),
+            }
+        );
+        let empty = script(dir.path(), "empty", "#!/bin/sh\nexit 0\n");
+        let err = grok_cli(empty.to_str().unwrap(), work.to_str().unwrap(), "ping")
+            .await
+            .unwrap_err();
+        assert_eq!(err, RunError::Failed("grok returned no message"));
+        let missing = grok_cli(
+            "/no/such/vault-doorbell-grok",
+            work.to_str().unwrap(),
+            "ping",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing, RunError::Failed("could not start grok"));
+        let sleeper = script(dir.path(), "sleep", "#!/bin/sh\nsleep 30\n");
+        let runner = Runner::GrokCli {
+            bin: sleeper.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+        };
+        let err = runner
+            .run("ping", Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err, RunError::Timeout);
+        let bad = grok_cli("/bin/true", "/no/such/grok-workdir", "ping")
+            .await
+            .unwrap_err();
+        assert_eq!(bad, RunError::Failed("grok workdir is not a directory"));
     }
 }

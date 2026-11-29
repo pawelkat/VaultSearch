@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pawelkat.github.io/vault-ontology/schema/callback.schema.json",
   "title": "vault/callback/<bot> callback (JSON-LD)",
-  "description": "Terminal callback published on vault/callback/<bot>. No result body. The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
+  "description": "Terminal callback published on vault/callback/<bot>. No result body. Optional resultRef points at a vault result note. The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -64,6 +64,30 @@
     "ts": {
       "type": "string",
       "format": "date-time"
+    },
+    "resultRef": {
+      "type": "string",
+      "pattern": "^Agents/Results/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$",
+      "description": "Optional vault-relative path of the result note (Agents/Results/YYYY-MM/<id>.md). Only for status Done, or Error when a partial answer was written. The callback itself still has no result body."
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "resultRef"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "enum": [
+              "Done",
+              "Error"
+            ]
+          }
+        }
+      }
+    }
+  ]
 }

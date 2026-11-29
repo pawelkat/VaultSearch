@@ -120,7 +120,14 @@ fn handle_http(stream: &mut std::net::TcpStream, cap: &Capture) -> std::io::Resu
 }
 
 fn callback(id: &str, from: &str) -> serde_json::Value {
-    callback_document(id, from, "Done", None, "2026-11-29T21:05:00Z")
+    callback_document(id, from, "Done", None, "2026-11-29T21:05:00Z", None)
+}
+
+#[test]
+fn callback_with_result_ref_passes_the_bundled_schema() {
+    let mut doc = callback("req-result-ref", "towerx-qwen");
+    doc["resultRef"] = serde_json::json!("Agents/Results/2026-11/req-result-ref.md");
+    vault_doorbell::validate_callback(&doc).expect("resultRef must be accepted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

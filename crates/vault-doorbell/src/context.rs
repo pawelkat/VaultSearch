@@ -150,6 +150,10 @@ mod tests {
             terms.get("hostedOn").map(String::as_str),
             Some("https://pawelkat.github.io/vault-ontology/ns#hostedOn")
         );
+        assert_eq!(
+            terms.get("requestKey").map(String::as_str),
+            Some("https://pawelkat.github.io/vault-ontology/ns#requestKey")
+        );
         assert!(!terms.contains_key("schemaVersion"));
         assert_eq!(doc["@context"], CONTEXT_URL);
     }
@@ -162,11 +166,16 @@ mod tests {
             "Done",
             None,
             "2026-11-29T12:00:00Z",
+            Some("Agents/Results/2026-11/2026-11-29-0001.md"),
         );
         let terms = predicate_iris(&doc).unwrap();
         assert_eq!(
             terms.get("status").map(String::as_str),
             Some("https://pawelkat.github.io/vault-ontology/ns#requestStatus")
+        );
+        assert_eq!(
+            terms.get("resultRef").map(String::as_str),
+            Some("https://pawelkat.github.io/vault-ontology/ns#resultRef")
         );
         assert_eq!(
             terms.get("id").map(String::as_str),
