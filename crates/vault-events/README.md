@@ -349,9 +349,10 @@ Zenoh session.
   `--permission-mode bypassPermissions` and no `--allow` rules, so it can do
   whatever an interactive session can. Unapproved or untrusted runs are not
   affected. When a restricted run's tool call is refused, grok ends the turn;
-  the runner then resumes the same session once (at most 8 turns, within the
-  remaining timeout) with a fixed prompt that names the refused command and
-  asks the model to record it (for example, mark its task note blocked). The
+  the runner then resumes that session once with `--resume` (at most 8
+  turns, within the remaining timeout) with a fixed prompt that names the
+  refused command and asks the model to record it (for example, mark its
+  task note blocked). The
   callback stays `Error` with reason `permission cancelled`, and the result
   note holds the text of both turns. The turn budget is
   `VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED` (default 30). A request `maxTurns`

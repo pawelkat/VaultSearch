@@ -9,8 +9,8 @@
 //! default), or `--permission-mode bypassPermissions` and no allow list
 //! ([`GrokPermission::Full`], set by `VAULT_DOORBELL_GROK_PERMISSION_MODE`).
 //! Any other run stays on `default`. A restricted run that hits a refusal
-//! is resumed once in the same session with a fixed prompt, so it can
-//! record the refusal (for example, mark its task note blocked).
+//! is resumed once with `--resume` of that session and a fixed prompt, so
+//! it can record the refusal (for example, mark its task note blocked).
 //! Stderr that says a headless run cannot ask for approval is
 //! `permission cancelled`, not success. A deadline kills that child
 //! and returns [`RunError::Failed`] with reason `timeout`.
@@ -318,6 +318,7 @@ async fn grok_cli(
         scoped,
         allow,
         session_id: &session_id,
+        resume: false,
     })
     .await;
     let _ = std::fs::remove_file(&path);
@@ -331,8 +332,10 @@ async fn grok_cli(
     if left < Duration::from_secs(20) {
         return first;
     }
-    // One fixed follow-up turn in the same session. The request body is
-    // not repeated; the refusal line comes from grok's own stderr.
+    // One follow-up in the same session. `--session-id` starts a new
+    // conversation and grok 1.0.92 rejects it when the id already exists,
+    // so the follow-up uses `--resume`. The request body is not repeated;
+    // the refusal line comes from grok's own stderr.
     let follow_up = recovery_prompt(&refusal);
     let path2 = path.with_extension("recover.txt");
     if std::fs::write(&path2, follow_up).is_err() {
@@ -347,6 +350,7 @@ async fn grok_cli(
         scoped,
         allow,
         session_id: &session_id,
+        resume: true,
     })
     .await;
     let _ = std::fs::remove_file(&path2);
@@ -433,6 +437,7 @@ fn grok_argv(
     session_id: &str,
     scoped: bool,
     allow: GrokAllow<'_>,
+    resume: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "--cwd".into(),
@@ -448,7 +453,7 @@ fn grok_argv(
         }
         .into(),
         "--no-memory".into(),
-        "--session-id".into(),
+        if resume { "--resume" } else { "--session-id" }.into(),
         session_id.into(),
         "--max-turns".into(),
         max_turns.max(1).to_string(),
@@ -503,6 +508,8 @@ struct GrokChild<'a> {
     scoped: bool,
     allow: GrokAllow<'a>,
     session_id: &'a str,
+    /// Second call after a refusal. Uses `--resume` instead of `--session-id`.
+    resume: bool,
 }
 
 /// Also returns grok's refusal line when a tool call was refused.
@@ -522,8 +529,11 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         scoped,
         allow,
         session_id,
+        resume,
     } = child_spec;
-    let args = grok_argv(workdir, prompt, max_turns, session_id, scoped, allow);
+    let args = grok_argv(
+        workdir, prompt, max_turns, session_id, scoped, allow, resume,
+    );
     let mut child = match tokio::process::Command::new(bin)
         .current_dir(workdir)
         .args(&args)
@@ -1195,16 +1205,23 @@ mod tests {
         let calls = calls(&log);
         assert_eq!(calls.len(), 2, "{calls:?}");
         for call in &calls {
-            assert!(
-                call.contains(&format!("--session-id\n{session}\n")),
-                "{call}"
-            );
             assert!(call.contains("--permission-mode\ndontAsk\n"), "{call}");
             assert!(call.contains("--allow\nBash(timedatectl*)\n"), "{call}");
         }
+        assert!(
+            calls[0].contains(&format!("--session-id\n{session}\n")),
+            "{}",
+            calls[0]
+        );
+        assert!(!calls[0].contains("--resume\n"), "{}", calls[0]);
         assert!(calls[0].contains("--max-turns\n30\n"));
         assert!(calls[0].contains("Run the deploy note"));
         let second = &calls[1];
+        assert!(
+            second.contains(&format!("--resume\n{session}\n")),
+            "{second}"
+        );
+        assert!(!second.contains("--session-id\n"), "{second}");
         assert!(
             second.contains(&format!("--max-turns\n{RECOVERY_TURNS}\n")),
             "{second}"
