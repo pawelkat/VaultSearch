@@ -422,6 +422,24 @@ impl LlamaSwitch {
         approved: Option<bool>,
         from: &str,
     ) -> Result<String, RunError> {
+        let trusted = self.trusted_senders.iter().any(|s| s == from);
+        self.run_checked(body, Some((approved, trusted))).await
+    }
+
+    /// Run on the host itself (`vault-events llama ...`). The caller is the
+    /// host user, so there is no sender or approval check. The allowlist,
+    /// quiet hours, the lock, and rollback still apply.
+    pub async fn run_on_host(&self, body: &str) -> Result<String, RunError> {
+        self.run_checked(body, None).await
+    }
+
+    /// `sender` is `(approved, trusted)` for a doorbell request, `None` on
+    /// the host.
+    async fn run_checked(
+        &self,
+        body: &str,
+        sender: Option<(Option<bool>, bool)>,
+    ) -> Result<String, RunError> {
         let op = parse_op(body).map_err(RunError::Rejected)?;
         let allowlist = load_allowlist(&self.allowlist_path, &self.home)
             .map_err(|_| RunError::Failed("the model allowlist could not be read"))?;
@@ -432,11 +450,13 @@ impl LlamaSwitch {
                     .iter()
                     .find(|e| e.id == id)
                     .ok_or(RunError::Rejected("model is not in the allowlist"))?;
-                if !self.trusted_senders.iter().any(|s| s == from) {
-                    return Err(RunError::Rejected("sender may not switch models"));
-                }
-                if approved != Some(true) {
-                    return Err(RunError::Rejected("model switch is not approved"));
+                if let Some((approved, trusted)) = sender {
+                    if !trusted {
+                        return Err(RunError::Rejected("sender may not switch models"));
+                    }
+                    if approved != Some(true) {
+                        return Err(RunError::Rejected("model switch is not approved"));
+                    }
                 }
                 if let Some(quiet) = self.quiet_hours {
                     match (self.clock)() {
@@ -450,6 +470,10 @@ impl LlamaSwitch {
                 if !entry.path.is_file() {
                     return Err(RunError::Failed("the model file is missing"));
                 }
+                // The doorbell worker and the host CLI may both try.
+                let Some(_lock) = SwitchLock::try_take(&self.model_env) else {
+                    return Err(RunError::Rejected("another model switch is running"));
+                };
                 self.switch(entry).await
             }
         }
@@ -812,6 +836,28 @@ fn strip_nulls(doc: Value) -> Value {
                 .collect(),
         ),
         other => other,
+    }
+}
+
+/// `flock` on `<model env dir>/.model-switch.lock`, released on drop.
+struct SwitchLock {
+    _file: fs::File,
+}
+
+impl SwitchLock {
+    fn try_take(model_env: &Path) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let dir = model_env.parent()?;
+        fs::create_dir_all(dir).ok()?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".model-switch.lock"))
+            .ok()?;
+        // SAFETY: flock on a descriptor we own; it is released when `file` closes.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        (rc == 0).then_some(Self { _file: file })
     }
 }
 

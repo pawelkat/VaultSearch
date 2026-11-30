@@ -473,3 +473,49 @@ async fn doorbell_worker_runs_the_switch_and_rejects_untrusted() {
     assert!(note.contains("| Result | switched |"));
     assert_eq!(read_selected(&rig.env).id.as_deref(), Some("gemma"));
 }
+
+#[tokio::test]
+async fn host_run_skips_the_sender_check_but_not_quiet_hours_or_the_allowlist() {
+    let rig = rig(AFTERNOON).await;
+    rig.switch.run_on_host("switch gemma").await.unwrap();
+    assert_eq!(read_selected(&rig.env).id.as_deref(), Some("gemma"));
+    assert_eq!(
+        rig.switch.run_on_host("switch /tmp/x.gguf").await,
+        Err(RunError::Rejected("model is not in the allowlist"))
+    );
+    let night = rig_switch_at(&rig, 2 * 60);
+    assert_eq!(
+        night.run_on_host("switch qwen").await,
+        Err(RunError::Rejected("quiet hours"))
+    );
+}
+
+#[tokio::test]
+async fn a_held_lock_refuses_a_second_switch() {
+    use std::os::fd::AsRawFd;
+    let rig = rig(AFTERNOON).await;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(rig.env.parent().unwrap().join(".model-switch.lock"))
+        .unwrap();
+    // SAFETY: test-owned descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(
+        rig.switch.run("switch gemma", Some(true), "koder").await,
+        Err(RunError::Rejected("another model switch is running"))
+    );
+    assert!(log(&rig).is_empty());
+    drop(lock);
+    rig.switch
+        .run("switch gemma", Some(true), "koder")
+        .await
+        .unwrap();
+}
+
+fn rig_switch_at(rig: &Rig, minute: u16) -> LlamaSwitch {
+    let mut sw = rig.switch.clone();
+    sw.clock = Arc::new(move || Some(minute));
+    sw
+}

@@ -361,7 +361,10 @@ Zenoh session.
   With that env file present, `vault/caps/<device>` adds `servesModel`
   (`id/<device>-<id>`) and names the live model in `comment`, but only when
   `/props` `model_path` matches the selected file (`--caps-model-env` to
-  override the path).
+  override the path). On the host, `vault-events llama list` and
+  `vault-events llama switch <id>` run the same code without Zenoh (no
+  sender check; allowlist, quiet hours, a `flock` shared with the worker,
+  and rollback still apply).
 - **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
   for the box hub (the agent will also try to start it). A file lock on
   `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.

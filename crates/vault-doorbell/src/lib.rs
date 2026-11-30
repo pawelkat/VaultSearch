@@ -30,7 +30,8 @@ mod worker;
 
 pub use bridge::Handle as BridgeHandle;
 pub use config::{
-    config_path, load, load_bridge, webhooks_path, BridgeSettings, Host, LlamaWorker, Settings,
+    config_path, load, load_bridge, load_llama, webhooks_path, BridgeSettings, Host, LlamaWorker,
+    Settings,
 };
 pub use llama::{
     load_allowlist, model_id_ok, parse_allowlist, parse_op, read_selected, render_model_env,

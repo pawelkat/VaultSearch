@@ -192,6 +192,29 @@ pub fn host_from(file: &BTreeMap<String, String>) -> Result<Option<Host>, BoxErr
     }))
 }
 
+/// The `LlamaSwitch` settings for `vault-events llama` on the host. Needs
+/// `VAULT_DOORBELL_DEVICE` and `VAULT_DOORBELL_LLAMA_ENABLE=1` in the same
+/// config file the worker reads.
+pub fn load_llama() -> Result<crate::llama::LlamaSwitch, BoxError> {
+    let file = load_env_file(&config_path())?;
+    let mut resolved = BTreeMap::new();
+    for key in KEYS {
+        if let Some(value) = merged(&file, key) {
+            resolved.insert((*key).to_string(), value);
+        }
+    }
+    let device_id = required(&resolved, "VAULT_DOORBELL_DEVICE")?;
+    if !is_slug(&device_id) {
+        return Err(format!("VAULT_DOORBELL_DEVICE {device_id:?} is not a slug").into());
+    }
+    let state = state_dir(&resolved);
+    match llama_worker(&resolved, &device_id, &[], &state, &home()) {
+        Ok(Some(worker)) => Ok(worker.switch),
+        Ok(None) => Err("VAULT_DOORBELL_LLAMA_ENABLE is not 1".into()),
+        Err(reason) => Err(reason.into()),
+    }
+}
+
 const DEFAULT_LLAMA_HEALTH: Duration = Duration::from_secs(300);
 
 /// `Ok(None)` when `VAULT_DOORBELL_LLAMA_ENABLE` is not `1`. `Err` is a
