@@ -42,12 +42,17 @@ pub enum Runner {
         max_turns_approved: u32,
         trusted_senders: Vec<String>,
     },
+    /// List or switch the one llama-server model. See [`crate::llama`].
+    LlamaSwitch(Arc<crate::llama::LlamaSwitch>),
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     Timeout,
+    /// The runner refused the request before changing anything. The
+    /// callback status is `Rejected`. Safe to put in a callback reason.
+    Rejected(&'static str),
     /// Safe to put in a callback reason. Never includes the request body.
     Failed(&'static str),
     /// The run failed and still produced answer text.
@@ -101,6 +106,9 @@ impl Runner {
                 );
                 grok_cli(bin, workdir, body, max_turns, timeout).await
             }
+            // The switch bounds its own waits (health timeout, systemctl
+            // timeouts). Cutting it off midway could leave the unit stopped.
+            Runner::LlamaSwitch(switch) => switch.run(body, turns.approved, turns.from).await,
             Runner::Func(f) => {
                 match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await {
                     Ok(result) => result,

@@ -152,6 +152,8 @@ mod tests {
             Some("Notes/x.md"),
         );
         assert!(validate_callback(&bad_path).is_err());
+        let llama = worker_snapshot("towerx-llama", "towerx", "LlamaSwitch", Some("Busy"));
+        assert!(validate_worker(&llama).is_ok());
         let grok = worker_snapshot("towerx-grok", "towerx", "GrokCli", Some("Idle"));
         validate_worker(&grok).unwrap();
         assert_eq!(grok["requestKey"], "vault/request/towerx-grok");

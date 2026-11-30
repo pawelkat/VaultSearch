@@ -244,6 +244,7 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                 Ok(text) if !text.is_empty() => store(live, req, "Done", &text, Some("ok")),
                 Ok(_) => bare("Error", Some("the runner returned no message")),
                 Err(RunError::Timeout) => bare("Timeout", Some("the job exceeded its timeout")),
+                Err(RunError::Rejected(reason)) => bare("Rejected", Some(reason)),
                 Err(RunError::Partial { reason, text }) if !text.is_empty() => {
                     let outcome = store(live, req, "Error", &text, None);
                     if outcome.result_ref.is_some() {

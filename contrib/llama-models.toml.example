@@ -1,0 +1,18 @@
+# ~/.config/llama-server/models.toml
+# Host-local allowlist for the doorbell LlamaSwitch worker. A request names
+# only an id from this file. Never commit the host copy or put it in the vault.
+#
+# id    [a-z0-9._-], used in `switch <id>` and in caps servesModel
+#       (https://pawelkat.github.io/vault-ontology/id/<device>-<id>).
+# label shown in the caps comment and result notes.
+# path  absolute (or ~/) .gguf, no spaces or quotes.
+# ctx   becomes -c.
+# args  extra llama-server flags for this model. The unit owns -m, -c,
+#       --host, --port, --mcp-servers-config and the Hugging Face flags.
+
+[[model]]
+id = "qwen3.5-9b-q5_k_m"
+label = "Qwen3.5-9B Q5_K_M"
+path = "~/models/Qwen3.5-9B-Q5_K_M.gguf"
+ctx = 16384
+args = []

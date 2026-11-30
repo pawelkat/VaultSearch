@@ -78,6 +78,16 @@ pub struct Host {
     /// Grok was requested but not configured well enough to start.
     /// The Qwen worker still starts.
     pub grok_skip: Option<String>,
+    pub llama: Option<LlamaWorker>,
+    /// The llama worker was requested but could not start. Others still do.
+    pub llama_skip: Option<String>,
+}
+
+/// `LlamaSwitch` worker. Every value is host-local config.
+#[derive(Debug, Clone)]
+pub struct LlamaWorker {
+    pub settings: Settings,
+    pub switch: crate::llama::LlamaSwitch,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +115,17 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_TIMEOUT_SECS",
     "VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED",
     "VAULT_DOORBELL_GROK_TRUSTED_SENDERS",
+    "VAULT_DOORBELL_LLAMA_ENABLE",
+    "VAULT_DOORBELL_LLAMA_WORKER",
+    "VAULT_DOORBELL_LLAMA_MODELS",
+    "VAULT_DOORBELL_LLAMA_MODEL_ENV",
+    "VAULT_DOORBELL_LLAMA_UNIT",
+    "VAULT_DOORBELL_LLAMA_URL",
+    "VAULT_DOORBELL_LLAMA_HEALTH_SECS",
+    "VAULT_DOORBELL_LLAMA_MAX_MODELS",
+    "VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS",
+    "VAULT_DOORBELL_LLAMA_QUIET_HOURS",
+    "VAULT_DOORBELL_LLAMA_SYSTEMCTL",
 ];
 
 pub fn load() -> Result<Option<Host>, BoxError> {
@@ -155,11 +176,196 @@ pub fn host_from(file: &BTreeMap<String, String>) -> Result<Option<Host>, BoxErr
         default_timeout: DEFAULT_TIMEOUT,
     };
     let (grok, grok_skip) = grok_worker(file, &device_id, &worker_id, &state_dir);
+    let taken: Vec<&str> = std::iter::once(worker_id.as_str())
+        .chain(grok.as_ref().map(|g| g.settings.worker_id.as_str()))
+        .collect();
+    let (llama, llama_skip) = match llama_worker(file, &device_id, &taken, &state_dir, &home()) {
+        Ok(llama) => (llama, None),
+        Err(reason) => (None, Some(reason)),
+    };
     Ok(Some(Host {
         qwen,
         grok,
         grok_skip,
+        llama,
+        llama_skip,
     }))
+}
+
+const DEFAULT_LLAMA_HEALTH: Duration = Duration::from_secs(300);
+
+/// `Ok(None)` when `VAULT_DOORBELL_LLAMA_ENABLE` is not `1`. `Err` is a
+/// reason to log; the other workers still start.
+pub fn llama_worker(
+    file: &BTreeMap<String, String>,
+    device_id: &str,
+    taken: &[&str],
+    state_dir: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<Option<LlamaWorker>, String> {
+    if file.get("VAULT_DOORBELL_LLAMA_ENABLE").map(String::as_str) != Some("1") {
+        return Ok(None);
+    }
+    let worker_id = file
+        .get("VAULT_DOORBELL_LLAMA_WORKER")
+        .cloned()
+        .unwrap_or_else(|| format!("{device_id}-llama"));
+    if !is_slug(&worker_id) {
+        return Err(format!(
+            "VAULT_DOORBELL_LLAMA_WORKER {worker_id:?} is not a slug"
+        ));
+    }
+    if taken.contains(&worker_id.as_str()) {
+        return Err("llama worker id matches another worker id".into());
+    }
+    let path_key = |key: &str, default: &str| -> PathBuf {
+        let text = file
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default.to_string());
+        match text.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(text),
+        }
+    };
+    let allowlist_path = path_key(
+        "VAULT_DOORBELL_LLAMA_MODELS",
+        "~/.config/llama-server/models.toml",
+    );
+    let model_env = path_key(
+        "VAULT_DOORBELL_LLAMA_MODEL_ENV",
+        "~/.config/llama-server/model.env",
+    );
+    if !allowlist_path.is_absolute() || !model_env.is_absolute() {
+        return Err("VAULT_DOORBELL_LLAMA_MODELS and _MODEL_ENV must be absolute".into());
+    }
+    // Refuse to start with a broken allowlist instead of failing per request.
+    crate::llama::load_allowlist(&allowlist_path, home)?;
+    let unit = file
+        .get("VAULT_DOORBELL_LLAMA_UNIT")
+        .cloned()
+        .unwrap_or_else(|| "llama-server.service".into());
+    if !unit_ok(&unit) {
+        return Err(format!(
+            "VAULT_DOORBELL_LLAMA_UNIT {unit:?} is not a .service name"
+        ));
+    }
+    let llama_url = file
+        .get("VAULT_DOORBELL_LLAMA_URL")
+        .cloned()
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    if !loopback_url_ok(&llama_url) {
+        return Err("VAULT_DOORBELL_LLAMA_URL must be http://127.0.0.1:<port>".into());
+    }
+    let health_timeout = match file.get("VAULT_DOORBELL_LLAMA_HEALTH_SECS") {
+        None => DEFAULT_LLAMA_HEALTH,
+        Some(text) => {
+            let secs: u64 = text
+                .parse()
+                .map_err(|_| "VAULT_DOORBELL_LLAMA_HEALTH_SECS is not a number".to_string())?;
+            if !(5..=900).contains(&secs) {
+                return Err("VAULT_DOORBELL_LLAMA_HEALTH_SECS must be 5..=900".into());
+            }
+            Duration::from_secs(secs)
+        }
+    };
+    let max_models = match file.get("VAULT_DOORBELL_LLAMA_MAX_MODELS") {
+        None => 1,
+        Some(text) => {
+            let n: u32 = text
+                .parse()
+                .map_err(|_| "VAULT_DOORBELL_LLAMA_MAX_MODELS is not a number".to_string())?;
+            if n < 1 {
+                return Err("VAULT_DOORBELL_LLAMA_MAX_MODELS must be >= 1".into());
+            }
+            n
+        }
+    };
+    let trusted_senders = parse_slug_list(
+        file.get("VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS")
+            .map(String::as_str),
+        "VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS",
+    )?;
+    let quiet_hours = match file.get("VAULT_DOORBELL_LLAMA_QUIET_HOURS") {
+        None => None,
+        Some(text) => Some(
+            crate::llama::QuietHours::parse(text)
+                .map_err(|e| format!("VAULT_DOORBELL_LLAMA_QUIET_HOURS: {e}"))?,
+        ),
+    };
+    let systemctl = file
+        .get("VAULT_DOORBELL_LLAMA_SYSTEMCTL")
+        .cloned()
+        .unwrap_or_else(|| "systemctl".into());
+    // Two health waits (switch and rollback) plus stop/start.
+    let default_timeout = (health_timeout * 2 + Duration::from_secs(120)).min(MAX_TIMEOUT);
+    Ok(Some(LlamaWorker {
+        settings: Settings {
+            worker_id,
+            device_id: device_id.to_string(),
+            runner_kind: "LlamaSwitch".into(),
+            proxy_url: String::new(),
+            state_dir: state_dir.to_path_buf(),
+            default_timeout,
+        },
+        switch: crate::llama::LlamaSwitch {
+            device_id: device_id.to_string(),
+            allowlist_path,
+            home: home.to_path_buf(),
+            model_env,
+            unit,
+            systemctl,
+            llama_url,
+            health_timeout,
+            poll: Duration::from_millis(500),
+            max_models,
+            trusted_senders,
+            quiet_hours,
+            clock: std::sync::Arc::new(crate::llama::local_minute_of_day),
+        },
+    }))
+}
+
+fn unit_ok(unit: &str) -> bool {
+    unit.len() <= 100
+        && unit.ends_with(".service")
+        && unit.len() > ".service".len()
+        && unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+fn loopback_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('/');
+    match rest.rsplit_once(':') {
+        Some((host, port)) => {
+            matches!(host, "127.0.0.1" | "localhost") && port.parse::<u16>().is_ok()
+        }
+        None => false,
+    }
+}
+
+fn parse_slug_list(text: Option<&str>, key: &str) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(vec!["koder".into()]);
+    };
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let slug = part.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        if !is_slug(slug) {
+            return Err(format!("{key} has {slug:?} which is not a slug"));
+        }
+        if !out.iter().any(|have| have == slug) {
+            out.push(slug.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn grok_worker(
@@ -434,5 +640,83 @@ mod tests {
         assert!(host.grok.is_none());
         assert!(host.qwen.worker_id == "towerx-qwen");
         assert!(host.grok_skip.unwrap().contains("not a slug"));
+    }
+
+    fn llama_map(dir: &std::path::Path) -> BTreeMap<String, String> {
+        let models = dir.join("models.toml");
+        std::fs::write(
+            &models,
+            "[[model]]\nid = \"qwen3.5-9b-q5_k_m\"\npath = \"/m/q.gguf\"\nctx = 16384\n",
+        )
+        .unwrap();
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_LLAMA_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_LLAMA_MODELS".into(),
+            models.display().to_string(),
+        );
+        map.insert(
+            "VAULT_DOORBELL_LLAMA_MODEL_ENV".into(),
+            dir.join("model.env").display().to_string(),
+        );
+        map
+    }
+
+    #[test]
+    fn llama_worker_defaults_to_one_model_koder_and_device_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = llama_map(dir.path());
+        map.insert(
+            "VAULT_DOORBELL_LLAMA_QUIET_HOURS".into(),
+            "23:00-07:00".into(),
+        );
+        let host = host_from(&map).unwrap().unwrap();
+        assert!(host.llama_skip.is_none(), "{:?}", host.llama_skip);
+        let llama = host.llama.unwrap();
+        assert_eq!(llama.settings.worker_id, "towerx-llama");
+        assert_eq!(llama.settings.runner_kind, "LlamaSwitch");
+        assert_eq!(llama.switch.max_models, 1);
+        assert_eq!(llama.switch.trusted_senders, vec!["koder".to_string()]);
+        assert_eq!(llama.switch.unit, "llama-server.service");
+        assert_eq!(llama.switch.llama_url, "http://127.0.0.1:8080");
+        assert_eq!(llama.switch.health_timeout, Duration::from_secs(300));
+        assert!(llama.switch.quiet_hours.unwrap().contains(23 * 60));
+        assert!(llama.settings.default_timeout <= MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn bad_llama_keys_skip_only_the_llama_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad: &[(&str, &str)] = &[
+            ("VAULT_DOORBELL_LLAMA_MAX_MODELS", "0"),
+            ("VAULT_DOORBELL_LLAMA_MAX_MODELS", "one"),
+            ("VAULT_DOORBELL_LLAMA_UNIT", "llama-server; rm -rf"),
+            ("VAULT_DOORBELL_LLAMA_UNIT", "llama-server.timer"),
+            ("VAULT_DOORBELL_LLAMA_URL", "http://10.0.0.5:8080"),
+            ("VAULT_DOORBELL_LLAMA_URL", "https://127.0.0.1:8080"),
+            ("VAULT_DOORBELL_LLAMA_HEALTH_SECS", "1"),
+            ("VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS", "Koder"),
+            ("VAULT_DOORBELL_LLAMA_QUIET_HOURS", "late"),
+            ("VAULT_DOORBELL_LLAMA_WORKER", "towerx-qwen"),
+            ("VAULT_DOORBELL_LLAMA_MODELS", "/nonexistent/models.toml"),
+        ];
+        for (key, value) in bad {
+            let mut map = llama_map(dir.path());
+            map.insert((*key).into(), (*value).into());
+            let host = host_from(&map).unwrap().unwrap();
+            assert!(host.llama.is_none(), "{key}={value}");
+            assert!(host.llama_skip.is_some(), "{key}={value}");
+            assert_eq!(host.qwen.worker_id, "towerx-qwen");
+        }
+        let mut map = llama_map(dir.path());
+        map.insert("VAULT_DOORBELL_LLAMA_MAX_MODELS".into(), "2".into());
+        map.insert("VAULT_DOORBELL_LLAMA_WORKER".into(), "towerx-models".into());
+        let llama = host_from(&map).unwrap().unwrap().llama.unwrap();
+        assert_eq!(llama.switch.max_models, 2);
+        assert_eq!(llama.settings.worker_id, "towerx-models");
+        let mut off = llama_map(dir.path());
+        off.remove("VAULT_DOORBELL_LLAMA_ENABLE");
+        let host = host_from(&off).unwrap().unwrap();
+        assert!(host.llama.is_none() && host.llama_skip.is_none());
     }
 }

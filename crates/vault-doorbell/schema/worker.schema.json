@@ -67,7 +67,8 @@
     "runnerKind": {
       "enum": [
         "QwenProxy",
-        "GrokCli"
+        "GrokCli",
+        "LlamaSwitch"
       ]
     },
     "status": {

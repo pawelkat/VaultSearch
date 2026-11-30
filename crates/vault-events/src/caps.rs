@@ -5,6 +5,11 @@
 //! `CodeSkill`, `codeRoot`, and `maxTokensSuggest` are left out until a later
 //! iteration. `ready` and `nCtx` are filled when a query arrives.
 //!
+//! When the host selects its llama model through the doorbell `LlamaSwitch`
+//! env file (`~/.config/llama-server/model.env`), the provider also gets
+//! `servesModel` (`id/<device>-<model id>`) and the comment names the live
+//! model. Both appear only when `/props` `model_path` matches that file.
+//!
 //! `nCtx` is `default_generation_settings.n_ctx` from llama-server `GET /props`
 //! (TowerX, 2026-11-27: 16384). There is no recorded `maxTokensSuggest` formula,
 //! so that key is omitted.
@@ -35,11 +40,20 @@ pub struct VaultCapsIdentity {
     pub endpoint_url: String,
 }
 
-/// Values read at query time. `n_ctx` is omitted from the document when `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Values read at query time. `n_ctx` and `model` are omitted from the
+/// document when `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VaultCapsLive {
     pub ready: bool,
     pub n_ctx: Option<u64>,
+    pub model: Option<LiveModel>,
+}
+
+/// The allowlisted model llama-server is serving now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveModel {
+    pub id: String,
+    pub label: String,
 }
 
 /// Where to read readiness. Llama URL must be loopback HTTP.
@@ -48,6 +62,13 @@ pub struct CapsProbe {
     pub llama_url: String,
     pub search_socket: PathBuf,
     pub timeout: Duration,
+    /// `LlamaSwitch` model env file. A missing file leaves the model out.
+    pub model_env: Option<PathBuf>,
+}
+
+/// `~/.config/llama-server/model.env`.
+pub fn default_model_env() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/llama-server/model.env"))
 }
 
 /// `vault/caps/<device>`
@@ -118,7 +139,15 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
     );
     provider.insert("@type".into(), json!("LlmChatProvider"));
     provider.insert("label".into(), json!(identity.label));
-    provider.insert("comment".into(), json!(identity.comment));
+    let comment = match &live.model {
+        Some(model) => format!(
+            "{} Live model: {}.",
+            identity.comment.trim_end(),
+            model.label
+        ),
+        None => identity.comment.clone(),
+    };
+    provider.insert("comment".into(), json!(comment));
     provider.insert(
         "hostedOn".into(),
         json!({
@@ -128,6 +157,12 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
         }),
     );
     provider.insert("providesSkill".into(), json!(["VaultSkill"]));
+    if let Some(model) = &live.model {
+        provider.insert(
+            "servesModel".into(),
+            json!(format!("{ID_BASE}{}-{}", identity.device, model.id)),
+        );
+    }
     provider.insert("endpointUrl".into(), json!(identity.endpoint_url));
     provider.insert("transport".into(), json!("ChatProxy"));
     provider.insert("scope".into(), json!("Tailnet"));
@@ -154,10 +189,34 @@ pub fn probe_vault_caps(probe: &CapsProbe) -> VaultCapsLive {
     let n_ctx = props
         .as_ref()
         .and_then(|reply| n_ctx_from_props(&reply.body));
+    let model = match (&probe.model_env, &props) {
+        (Some(path), Some(reply)) if reply.status == 200 => live_model(path, &reply.body),
+        _ => None,
+    };
     VaultCapsLive {
         ready: llama_ok && search_ok,
         n_ctx,
+        model,
     }
+}
+
+/// The model env selection, but only when `/props` `model_path` names the
+/// same file. A stale or hand-edited env file is not advertised.
+pub fn live_model(model_env: &std::path::Path, props_body: &[u8]) -> Option<LiveModel> {
+    let selected = vault_doorbell::read_selected(model_env);
+    let id = selected.id.filter(|id| vault_doorbell::model_id_ok(id))?;
+    let want = selected.path?;
+    let props: Value = serde_json::from_slice(props_body).ok()?;
+    let have = props.get("model_path").and_then(Value::as_str)?;
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    if base(have) != base(&want) {
+        return None;
+    }
+    let label = selected
+        .label
+        .filter(|l| !l.is_empty() && l.len() <= 80 && !l.contains('\n'))
+        .unwrap_or_else(|| id.clone());
+    Some(LiveModel { id, label })
 }
 
 pub fn n_ctx_from_props(body: &[u8]) -> Option<u64> {
@@ -185,10 +244,7 @@ pub async fn serve(
             let probe = probe.clone();
             let live = tokio::task::spawn_blocking(move || probe_vault_caps(&probe))
                 .await
-                .unwrap_or(VaultCapsLive {
-                    ready: false,
-                    n_ctx: None,
-                });
+                .unwrap_or_default();
             let body =
                 serde_json::to_vec(&vault_caps_document(&identity, &live)).unwrap_or_default();
             // A wildcard query still comes back on this device's own key.
@@ -366,6 +422,7 @@ mod tests {
             &VaultCapsLive {
                 ready: true,
                 n_ctx: Some(16384),
+                model: None,
             },
         );
         assert_eq!(doc["schemaVersion"], 2);
@@ -391,6 +448,7 @@ mod tests {
         assert!(!text.contains("maxTokensSuggest"));
         assert!(!text.contains("null"));
         assert!(!text.contains("\"tools\""));
+        assert!(provider.get("servesModel").is_none());
         assert_eq!(caps_key("towerx"), "vault/caps/towerx");
     }
 
@@ -401,11 +459,56 @@ mod tests {
             &VaultCapsLive {
                 ready: false,
                 n_ctx: None,
+                model: None,
             },
         );
         let provider = &doc["@graph"][0];
         assert_eq!(provider["ready"], false);
         assert!(provider.get("nCtx").is_none());
+    }
+
+    #[test]
+    fn live_model_adds_serves_model_and_names_it_in_the_comment() {
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(8192),
+                model: Some(LiveModel {
+                    id: "gemma-4-12b-it-q4_k_m".into(),
+                    label: "Gemma 4 12B-it Q4_K_M".into(),
+                }),
+            },
+        );
+        let provider = &doc["@graph"][0];
+        assert_eq!(
+            provider["servesModel"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx-gemma-4-12b-it-q4_k_m"
+        );
+        assert_eq!(provider["nCtx"], 8192);
+        assert!(provider["comment"]
+            .as_str()
+            .unwrap()
+            .ends_with("Live model: Gemma 4 12B-it Q4_K_M."));
+    }
+
+    #[test]
+    fn live_model_needs_props_to_match_the_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("model.env");
+        std::fs::write(
+            &env,
+            "LLAMA_MODEL_ID=qwen3.5-9b-q5_k_m\nLLAMA_MODEL_LABEL=\"Qwen3.5-9B Q5_K_M\"\nLLAMA_MODEL=/home/pawel/models/Qwen3.5-9B-Q5_K_M.gguf\nLLAMA_CTX=16384\n",
+        )
+        .unwrap();
+        let same = br#"{"model_path":"/home/pawel/models/Qwen3.5-9B-Q5_K_M.gguf"}"#;
+        let model = live_model(&env, same).unwrap();
+        assert_eq!(model.id, "qwen3.5-9b-q5_k_m");
+        assert_eq!(model.label, "Qwen3.5-9B Q5_K_M");
+        let other = br#"{"model_path":"/home/pawel/models/Other.gguf"}"#;
+        assert!(live_model(&env, other).is_none());
+        assert!(live_model(&env, b"{}").is_none());
+        assert!(live_model(&dir.path().join("missing.env"), same).is_none());
     }
 
     #[test]
@@ -453,6 +556,7 @@ mod tests {
             llama_url: "http://127.0.0.1:9".into(),
             search_socket: PathBuf::from("/tmp/vault-search-caps-key-test.sock"),
             timeout: Duration::from_millis(50),
+            model_env: None,
         };
         let devices = ["nitro5", "towerx"];
         let mut _guards = Vec::new();
