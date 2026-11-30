@@ -89,6 +89,8 @@ pub struct GrokWorker {
     pub max_turns_approved: u32,
     /// Request `from` values that may use `max_turns_approved`.
     pub trusted_senders: Vec<String>,
+    /// Directories an approved run may edit, besides the grok workdir.
+    pub allow_dirs: Vec<String>,
 }
 
 const KEYS: &[&str] = &[
@@ -105,6 +107,7 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_TIMEOUT_SECS",
     "VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED",
     "VAULT_DOORBELL_GROK_TRUSTED_SENDERS",
+    "VAULT_DOORBELL_GROK_ALLOW_DIRS",
 ];
 
 pub fn load() -> Result<Option<Host>, BoxError> {
@@ -217,6 +220,13 @@ fn grok_worker(
         Ok(list) => list,
         Err(err) => return (None, Some(err)),
     };
+    let allow_dirs = match parse_allow_dirs(
+        file.get("VAULT_DOORBELL_GROK_ALLOW_DIRS")
+            .map(String::as_str),
+    ) {
+        Ok(list) => list,
+        Err(err) => return (None, Some(err)),
+    };
     (
         Some(GrokWorker {
             settings: Settings {
@@ -231,6 +241,7 @@ fn grok_worker(
             workdir,
             max_turns_approved,
             trusted_senders,
+            allow_dirs,
         }),
         None,
     )
@@ -252,6 +263,30 @@ fn parse_max_turns(text: Option<&str>) -> Result<u32, String> {
         return Err("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED must be >= 1".into());
     }
     Ok(n)
+}
+
+fn parse_allow_dirs(text: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty()
+            || part.contains(['\0', '\n', '\r'])
+            || std::path::Path::new(part)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err("VAULT_DOORBELL_GROK_ALLOW_DIRS has an unsafe path".into());
+        }
+        out.push(part.to_string());
+    }
+    Ok(out)
 }
 
 fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
@@ -391,6 +426,7 @@ mod tests {
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
         assert_eq!(grok.max_turns_approved, 30);
         assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert!(grok.allow_dirs.is_empty());
         assert!(grok.settings.proxy_url.is_empty());
         assert!(host.grok_skip.is_none());
 
@@ -421,8 +457,19 @@ mod tests {
             "koder, grok-bot".into(),
         );
         map.insert("VAULT_DOORBELL_GROK_TIMEOUT_SECS".into(), "1800".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_ALLOW_DIRS".into(),
+            "/home/pawel/projects/VaultSearch, /home/pawel/Obsidian/Vault".into(),
+        );
         let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
         assert_eq!(grok.max_turns_approved, 8);
+        assert_eq!(
+            grok.allow_dirs,
+            vec![
+                "/home/pawel/projects/VaultSearch".to_string(),
+                "/home/pawel/Obsidian/Vault".to_string()
+            ]
+        );
         assert_eq!(
             grok.trusted_senders,
             vec!["koder".to_string(), "grok-bot".to_string()]

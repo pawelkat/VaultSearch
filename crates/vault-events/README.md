@@ -329,17 +329,24 @@ Zenoh session.
   chosen on TowerX and is **not yet in the vault ontology**; the worker,
   callback, and liveliness keys are. Template: `contrib/vault-doorbell.config.env.example`.
 - **Grok worker** (`VAULT_DOORBELL_GROK_ENABLE=1` in the same file): runner
-  `GrokCli` on that session. The prompt is a temp file. The argv keeps
-  `--permission-mode default`, `--no-memory`, and `--prompt-file`, and does
-  not pass `--always-approve` or `bypassPermissions`. `--max-turns` is 1
-  unless the request has `approved: true` and `from` is in
-  `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`). That budget is
+  `GrokCli` on that session. The prompt is a temp file. Every run passes
+  `--no-memory`, `--prompt-file`, and `--session-id`. It does not pass
+  `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
+  `--permission-mode` stays `default` unless the request has `approved: true`
+  and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`).
+  An approved run uses `--permission-mode dontAsk` and allow rules for `git`,
+  `cargo`, and `systemctl --user` on `vault-events-agent`.
+  `VAULT_DOORBELL_GROK_ALLOW_DIRS` adds `--add-dir` plus `Edit` and `Write`
+  rules for those directories. The turn budget is
   `VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED` (default 30). A request `maxTurns`
   may lower the budget and never raise it.
   `VAULT_DOORBELL_GROK_TIMEOUT_SECS` defaults to 1800 and is still capped at
   30 minutes, as is a request `timeout`. When the deadline hits, the grok
   process is killed and the callback is `Error` with reason `timeout`.
-  Exit 0 publishes `Done`. Any other exit is `Error`.
+  Exit 0 with text publishes `Done`. Stderr that says a headless run cannot
+  ask for approval publishes `Error` with reason `permission cancelled`.
+  Any other non-zero exit is `Error`. The result note and the run log record
+  `grok_session` when grok was started.
 - **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
   for the box hub (the agent will also try to start it). A file lock on
   `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.
