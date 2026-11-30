@@ -334,10 +334,16 @@ Zenoh session.
   `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
   `--permission-mode` stays `default` unless the request has `approved: true`
   and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`).
-  An approved run uses `--permission-mode dontAsk` and allow rules for `git`,
-  `cargo`, and `systemctl --user` on `vault-events-agent`.
-  `VAULT_DOORBELL_GROK_ALLOW_DIRS` adds `--add-dir` plus `Edit` and `Write`
-  rules for those directories. The turn budget is
+  An approved trusted run uses `--permission-mode dontAsk` and allow rules
+  `Bash(git*)`, `Bash(cargo*)`, and `systemctl --user` on
+  `vault-events-agent`. `VAULT_DOORBELL_GROK_ALLOW_DIRS` adds `Edit` and
+  `Write` rules for those directories. It does not pass `--add-dir`: this
+  grok rejects additional directories, and a session works only in its cwd.
+  `VAULT_DOORBELL_GROK_ALLOW_RULES` adds extra `--allow` rules for that same
+  approved trusted run, separated by `;`. Each rule is `Bash(...)`,
+  `Edit(...)`, `Write(...)`, or `Read(...)`. `Bash(*)`, `Bash(sudo*)`, and
+  `Bash(rm*)` are rejected. Unapproved runs stay on `default` and
+  `--max-turns` 1 and do not receive allow rules. The turn budget is
   `VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED` (default 30). A request `maxTurns`
   may lower the budget and never raise it.
   `VAULT_DOORBELL_GROK_TIMEOUT_SECS` defaults to 1800 and is still capped at

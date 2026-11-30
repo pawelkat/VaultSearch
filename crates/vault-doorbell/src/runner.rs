@@ -52,9 +52,13 @@ pub enum Runner {
         /// Used only when `approved` is true and `from` is trusted.
         max_turns_approved: u32,
         trusted_senders: Vec<String>,
-        /// Extra directories for an approved run. Each becomes
-        /// `--add-dir` plus `Edit` and `Write` allow rules.
+        /// Directories an approved run may edit. Each becomes `Edit`
+        /// and `Write` allow rules. `--add-dir` is not passed: this
+        /// grok rejects additional directories, and a session stays
+        /// in its cwd.
         allow_dirs: Vec<String>,
+        /// Extra `--allow` rules for an approved trusted run only.
+        allow_rules: Vec<String>,
     },
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
 }
@@ -106,6 +110,7 @@ impl Runner {
                 max_turns_approved,
                 trusted_senders,
                 allow_dirs,
+                allow_rules,
             } => {
                 let scoped = turns.approved == Some(true)
                     && trusted_senders.iter().any(|sender| sender == turns.from);
@@ -116,7 +121,19 @@ impl Runner {
                     *max_turns_approved,
                     trusted_senders,
                 );
-                grok_cli(bin, workdir, body, max_turns, timeout, scoped, allow_dirs).await
+                grok_cli(
+                    bin,
+                    workdir,
+                    body,
+                    max_turns,
+                    timeout,
+                    scoped,
+                    GrokAllow {
+                        dirs: allow_dirs,
+                        rules: allow_rules,
+                    },
+                )
+                .await
             }
             Runner::Func(f) => {
                 let result = match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await
@@ -230,7 +247,7 @@ async fn grok_cli(
     max_turns: u32,
     timeout: Duration,
     scoped: bool,
-    allow_dirs: &[String],
+    allow: GrokAllow<'_>,
 ) -> Ended {
     let dir = Path::new(workdir);
     if !dir.is_dir() {
@@ -266,7 +283,7 @@ async fn grok_cli(
         max_turns,
         timeout,
         scoped,
-        allow_dirs,
+        allow,
         session_id: &session_id,
     })
     .await;
@@ -311,7 +328,7 @@ fn grok_argv(
     max_turns: u32,
     session_id: &str,
     scoped: bool,
-    allow_dirs: &[String],
+    allow: GrokAllow<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "--cwd".into(),
@@ -328,11 +345,7 @@ fn grok_argv(
         max_turns.max(1).to_string(),
     ];
     if scoped {
-        for dir in allow_dirs {
-            args.push("--add-dir".into());
-            args.push(dir.clone());
-        }
-        for rule in approved_allow_rules(allow_dirs) {
+        for rule in approved_allow_rules(allow.dirs, allow.rules) {
             args.push("--allow".into());
             args.push(rule);
         }
@@ -342,10 +355,11 @@ fn grok_argv(
     args
 }
 
-fn approved_allow_rules(dirs: &[String]) -> Vec<String> {
+/// `git*` matches `git -C ...`. `git *` does not, on grok 1.0.92.
+fn approved_allow_rules(dirs: &[String], extra: &[String]) -> Vec<String> {
     let mut rules = vec![
-        "Bash(git *)".into(),
-        "Bash(cargo *)".into(),
+        "Bash(git*)".into(),
+        "Bash(cargo*)".into(),
         "Bash(systemctl --user status vault-events-agent)".into(),
         "Bash(systemctl --user restart vault-events-agent)".into(),
     ];
@@ -354,6 +368,7 @@ fn approved_allow_rules(dirs: &[String]) -> Vec<String> {
         rules.push(format!("Edit({dir}/**)"));
         rules.push(format!("Write({dir}/**)"));
     }
+    rules.extend_from_slice(extra);
     rules
 }
 
@@ -363,6 +378,12 @@ fn now_nonce() -> u64 {
     N.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy)]
+struct GrokAllow<'a> {
+    dirs: &'a [String],
+    rules: &'a [String],
+}
+
 struct GrokChild<'a> {
     bin: &'a str,
     workdir: &'a Path,
@@ -370,7 +391,7 @@ struct GrokChild<'a> {
     max_turns: u32,
     timeout: Duration,
     scoped: bool,
-    allow_dirs: &'a [String],
+    allow: GrokAllow<'a>,
     session_id: &'a str,
 }
 
@@ -382,10 +403,10 @@ async fn grok_cli_file(child_spec: GrokChild<'_>) -> Ended {
         max_turns,
         timeout,
         scoped,
-        allow_dirs,
+        allow,
         session_id,
     } = child_spec;
-    let args = grok_argv(workdir, prompt, max_turns, session_id, scoped, allow_dirs);
+    let args = grok_argv(workdir, prompt, max_turns, session_id, scoped, allow);
     let mut child = match tokio::process::Command::new(bin)
         .current_dir(workdir)
         .args(&args)
@@ -637,6 +658,7 @@ mod tests {
             max_turns_approved: 30,
             trusted_senders: trusted(),
             allow_dirs: Vec::new(),
+            allow_rules: vec!["Bash(timedatectl*)".into()],
         };
         let ended = runner
             .run_job(
@@ -661,6 +683,8 @@ mod tests {
             "{args}"
         );
         assert!(!args.contains("--allow\n"), "{args}");
+        assert!(!args.contains("--add-dir\n"), "{args}");
+        assert!(!args.contains("timedatectl"), "{args}");
         assert!(!args.contains("Who is Simon?"), "{args}");
         assert!(!args.contains("--always-approve"), "{args}");
         let mut prev = "";
@@ -701,6 +725,10 @@ mod tests {
             max_turns_approved: 30,
             trusted_senders: trusted(),
             allow_dirs: vec![repo.display().to_string(), vault.display().to_string()],
+            allow_rules: vec![
+                "Bash(timedatectl*)".into(),
+                "Read(/home/pawel/models/**)".into(),
+            ],
         };
         let ended = runner
             .run_job(
@@ -725,8 +753,10 @@ mod tests {
             args.contains(&format!("--session-id\n{session}\n")),
             "{args}"
         );
-        assert!(args.contains("--allow\nBash(git *)\n"), "{args}");
-        assert!(args.contains("--allow\nBash(cargo *)\n"), "{args}");
+        assert!(args.contains("--allow\nBash(git*)\n"), "{args}");
+        assert!(args.contains("--allow\nBash(cargo*)\n"), "{args}");
+        assert!(!args.contains("Bash(git *)"), "{args}");
+        assert!(!args.contains("Bash(cargo *)"), "{args}");
         assert!(
             args.contains("--allow\nBash(systemctl --user status vault-events-agent)\n"),
             "{args}"
@@ -735,10 +765,12 @@ mod tests {
             args.contains("--allow\nBash(systemctl --user restart vault-events-agent)\n"),
             "{args}"
         );
+        assert!(args.contains("--allow\nBash(timedatectl*)\n"), "{args}");
         assert!(
-            args.contains(&format!("--add-dir\n{}\n", repo.display())),
+            args.contains("--allow\nRead(/home/pawel/models/**)\n"),
             "{args}"
         );
+        assert!(!args.contains("--add-dir\n"), "{args}");
         assert!(
             args.contains(&format!("--allow\nEdit({}/**)\n", repo.display())),
             "{args}"
@@ -768,7 +800,10 @@ mod tests {
             30,
             Duration::from_secs(10),
             true,
-            &[],
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await;
         assert_eq!(
@@ -798,7 +833,10 @@ mod tests {
             1,
             Duration::from_secs(10),
             false,
-            &[],
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
         .result
@@ -818,7 +856,10 @@ mod tests {
             1,
             Duration::from_secs(10),
             false,
-            &[],
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
         .result
@@ -831,7 +872,10 @@ mod tests {
             1,
             Duration::from_secs(10),
             false,
-            &[],
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
         .result
@@ -844,7 +888,10 @@ mod tests {
             1,
             Duration::from_secs(10),
             false,
-            &[],
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
         .result
@@ -872,6 +919,7 @@ mod tests {
             max_turns_approved: 30,
             trusted_senders: trusted(),
             allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
         };
         let err = runner
             .run("ping", Duration::from_millis(500))
