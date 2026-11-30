@@ -99,6 +99,10 @@ pub struct GrokWorker {
     pub max_turns_approved: u32,
     /// Request `from` values that may use `max_turns_approved`.
     pub trusted_senders: Vec<String>,
+    /// Directories an approved run may edit, besides the grok workdir.
+    pub allow_dirs: Vec<String>,
+    /// Extra `--allow` rules for an approved trusted run.
+    pub allow_rules: Vec<String>,
 }
 
 const KEYS: &[&str] = &[
@@ -115,6 +119,8 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_TIMEOUT_SECS",
     "VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED",
     "VAULT_DOORBELL_GROK_TRUSTED_SENDERS",
+    "VAULT_DOORBELL_GROK_ALLOW_DIRS",
+    "VAULT_DOORBELL_GROK_ALLOW_RULES",
     "VAULT_DOORBELL_LLAMA_ENABLE",
     "VAULT_DOORBELL_LLAMA_WORKER",
     "VAULT_DOORBELL_LLAMA_MODELS",
@@ -446,6 +452,20 @@ fn grok_worker(
         Ok(list) => list,
         Err(err) => return (None, Some(err)),
     };
+    let allow_dirs = match parse_allow_dirs(
+        file.get("VAULT_DOORBELL_GROK_ALLOW_DIRS")
+            .map(String::as_str),
+    ) {
+        Ok(list) => list,
+        Err(err) => return (None, Some(err)),
+    };
+    let allow_rules = match parse_allow_rules(
+        file.get("VAULT_DOORBELL_GROK_ALLOW_RULES")
+            .map(String::as_str),
+    ) {
+        Ok(list) => list,
+        Err(err) => return (None, Some(err)),
+    };
     (
         Some(GrokWorker {
             settings: Settings {
@@ -460,6 +480,8 @@ fn grok_worker(
             workdir,
             max_turns_approved,
             trusted_senders,
+            allow_dirs,
+            allow_rules,
         }),
         None,
     )
@@ -481,6 +503,90 @@ fn parse_max_turns(text: Option<&str>) -> Result<u32, String> {
         return Err("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED must be >= 1".into());
     }
     Ok(n)
+}
+
+fn parse_allow_dirs(text: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty()
+            || part.contains(['\0', '\n', '\r'])
+            || std::path::Path::new(part)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err("VAULT_DOORBELL_GROK_ALLOW_DIRS has an unsafe path".into());
+        }
+        out.push(part.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_allow_rules(text: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    if text.contains(['\0', '\n', '\r', '`']) {
+        return Err("VAULT_DOORBELL_GROK_ALLOW_RULES has a rejected rule".into());
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in text.split(';') {
+        let rule = part.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if !is_allow_rule(rule) {
+            return Err("VAULT_DOORBELL_GROK_ALLOW_RULES has a rejected rule".into());
+        }
+        out.push(rule.to_string());
+    }
+    Ok(out)
+}
+
+fn is_allow_rule(rule: &str) -> bool {
+    let Some(rest) = rule
+        .strip_prefix("Bash(")
+        .or_else(|| rule.strip_prefix("Edit("))
+        .or_else(|| rule.strip_prefix("Write("))
+        .or_else(|| rule.strip_prefix("Read("))
+    else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return false;
+    };
+    if inner.is_empty() || inner.contains(['(', ')']) {
+        return false;
+    }
+    if rule.starts_with("Bash(") && bash_rule_rejected(inner) {
+        return false;
+    }
+    true
+}
+
+/// `Bash(*)`, `Bash(sudo*)`, and `Bash(rm*)` stay rejected, including a
+/// space before the star. `rmdir` is not `rm`.
+fn bash_rule_rejected(inner: &str) -> bool {
+    let cmd = inner.trim();
+    if cmd == "*" {
+        return true;
+    }
+    let Some(head) = cmd.split_whitespace().next() else {
+        return true;
+    };
+    let bare = head.trim_end_matches('*');
+    bare == "sudo" || bare == "rm"
 }
 
 fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
@@ -620,6 +726,8 @@ mod tests {
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
         assert_eq!(grok.max_turns_approved, 30);
         assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert!(grok.allow_dirs.is_empty());
+        assert!(grok.allow_rules.is_empty());
         assert!(grok.settings.proxy_url.is_empty());
         assert!(host.grok_skip.is_none());
 
@@ -643,6 +751,7 @@ mod tests {
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
         assert_eq!(grok.max_turns_approved, 30);
         assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert!(grok.allow_rules.is_empty());
 
         map.insert("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED".into(), "8".into());
         map.insert(
@@ -650,8 +759,19 @@ mod tests {
             "koder, grok-bot".into(),
         );
         map.insert("VAULT_DOORBELL_GROK_TIMEOUT_SECS".into(), "1800".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_ALLOW_DIRS".into(),
+            "/home/pawel/projects/VaultSearch, /home/pawel/Obsidian/Vault".into(),
+        );
         let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
         assert_eq!(grok.max_turns_approved, 8);
+        assert_eq!(
+            grok.allow_dirs,
+            vec![
+                "/home/pawel/projects/VaultSearch".to_string(),
+                "/home/pawel/Obsidian/Vault".to_string()
+            ]
+        );
         assert_eq!(
             grok.trusted_senders,
             vec!["koder".to_string(), "grok-bot".to_string()]
@@ -741,5 +861,63 @@ mod tests {
         off.remove("VAULT_DOORBELL_LLAMA_ENABLE");
         let host = host_from(&off).unwrap().unwrap();
         assert!(host.llama.is_none() && host.llama_skip.is_none());
+    }
+
+    #[test]
+    fn allow_rules_parse_and_unsafe_rules_are_rejected() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        map.insert(
+            "VAULT_DOORBELL_GROK_ALLOW_RULES".into(),
+            " Bash(timedatectl*) ; Bash(ls -l /home/pawel/models*) ; Read(/home/pawel/models/**) ;"
+                .into(),
+        );
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(
+            grok.allow_rules,
+            vec![
+                "Bash(timedatectl*)".to_string(),
+                "Bash(ls -l /home/pawel/models*)".to_string(),
+                "Read(/home/pawel/models/**)".to_string(),
+            ]
+        );
+        assert!(parse_allow_rules(None).unwrap().is_empty());
+        assert!(parse_allow_rules(Some("")).unwrap().is_empty());
+        assert!(parse_allow_rules(Some("   ")).unwrap().is_empty());
+
+        let rejected = [
+            "Bash(*)",
+            "Bash(sudo*)",
+            "Bash(sudo *)",
+            "Bash(rm*)",
+            "Bash(rm *)",
+            "Bash(rm -rf /tmp/*)",
+            "Bash(ls`id`)",
+            "Bash(ls)\nBash(pwd)",
+            "Exec(ls)",
+            "bash(ls)",
+            "Bash()",
+            "Edit()",
+            "not a rule",
+            "Bash(timedatectl*);Bash(*)",
+        ];
+        for rule in rejected {
+            assert!(parse_allow_rules(Some(rule)).is_err(), "accepted {rule:?}");
+            map.insert("VAULT_DOORBELL_GROK_ALLOW_RULES".into(), rule.into());
+            let host = host_from(&map).unwrap().unwrap();
+            assert!(host.grok.is_none(), "started grok for {rule:?}");
+            assert!(
+                host.grok_skip.unwrap().contains("ALLOW_RULES"),
+                "skip reason for {rule:?}"
+            );
+        }
+        assert!(parse_allow_rules(Some("Bash(rmdir *)")).is_ok());
+        assert!(
+            parse_allow_rules(Some("Bash(/home/pawel/.local/bin/vault-events llama *)")).is_ok()
+        );
     }
 }

@@ -28,10 +28,6 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#approved",
       "@type": "xsd:boolean"
     },
-    "maxTurns": {
-      "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTurns",
-      "@type": "xsd:integer"
-    },
     "at": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#scheduledAt",
       "@type": "xsd:dateTime"
@@ -51,6 +47,10 @@
     },
     "id": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requestId"
+    },
+    "maxTurns": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTurns",
+      "@type": "xsd:positiveInteger"
     },
     "mode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requestMode",

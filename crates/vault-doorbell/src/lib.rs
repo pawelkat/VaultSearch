@@ -87,6 +87,8 @@ pub async fn start(
             workdir: grok.workdir,
             max_turns_approved: grok.max_turns_approved,
             trusted_senders: grok.trusted_senders,
+            allow_dirs: grok.allow_dirs,
+            allow_rules: grok.allow_rules,
         };
         match spawn(session.clone(), grok.settings, runner, writer).await {
             Ok(handle) => handles.push(handle),

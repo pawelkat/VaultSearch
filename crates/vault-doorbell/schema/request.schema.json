@@ -84,12 +84,13 @@
       "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
     },
     "approved": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Omit means not approved. GrokCli uses a higher turn budget only when this is true and from is on the worker's host-local trusted-sender list (not a request field)."
     },
     "maxTurns": {
       "type": "integer",
       "minimum": 1,
-      "description": "Optional cap on grok turns. The worker never grants more than its config budget. More than 1 is used only when approved is true and from is a trusted sender configured on that host."
+      "description": "Optional cap on GrokCli turns (integer >= 1). The worker computes a budget of 1, or of its host-local approved budget only when approved is true and from is a trusted sender. maxTurns may only lower that budget; it is clamped and can never raise it. Omit to use the budget as-is."
     },
     "body": {
       "type": "string",

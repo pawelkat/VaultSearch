@@ -4,8 +4,11 @@
 //!
 //! [`Runner::GrokCli`] starts `grok` with the prompt in a temp file.
 //! `--max-turns` is 1 unless the request is approved and `from` is a
-//! trusted sender. A deadline kills that child and returns
-//! [`RunError::Failed`] with reason `timeout`.
+//! trusted sender. An approved run uses `--permission-mode dontAsk`
+//! and a fixed allow list. Any other run stays on `default`.
+//! Stderr that says a headless run cannot ask for approval is
+//! `permission cancelled`, not success. A deadline kills that child
+//! and returns [`RunError::Failed`] with reason `timeout`.
 
 use std::future::Future;
 use std::path::Path;
@@ -19,6 +22,14 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 
 pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>;
+
+/// One finished runner call. Qwen and the test double leave
+/// `grok_session` empty. Grok sets it once the child has been spawned.
+#[derive(Debug)]
+pub struct Ended {
+    pub result: Result<String, RunError>,
+    pub grok_session: Option<String>,
+}
 
 /// Request fields that decide the grok turn budget. Qwen ignores them.
 pub struct TurnContext<'a> {
@@ -41,6 +52,13 @@ pub enum Runner {
         /// Used only when `approved` is true and `from` is trusted.
         max_turns_approved: u32,
         trusted_senders: Vec<String>,
+        /// Directories an approved run may edit. Each becomes `Edit`
+        /// and `Write` allow rules. `--add-dir` is not passed: this
+        /// grok rejects additional directories, and a session stays
+        /// in its cwd.
+        allow_dirs: Vec<String>,
+        /// Extra `--allow` rules for an approved trusted run only.
+        allow_rules: Vec<String>,
     },
     /// List or switch the one llama-server model. See [`crate::llama`].
     LlamaSwitch(Arc<crate::llama::LlamaSwitch>),
@@ -63,7 +81,7 @@ pub enum RunError {
 }
 
 impl Runner {
-    pub async fn run(&self, body: &str, timeout: Duration) -> Result<String, RunError> {
+    pub async fn run(&self, body: &str, timeout: Duration) -> Ended {
         self.run_job(
             body,
             timeout,
@@ -76,19 +94,19 @@ impl Runner {
         .await
     }
 
-    pub async fn run_job(
-        &self,
-        body: &str,
-        timeout: Duration,
-        turns: TurnContext<'_>,
-    ) -> Result<String, RunError> {
+    pub async fn run_job(&self, body: &str, timeout: Duration, turns: TurnContext<'_>) -> Ended {
         match self {
             Runner::QwenProxy { base_url } => {
                 let base_url = base_url.clone();
                 let body = body.to_string();
-                match tokio::time::timeout(timeout, qwen_proxy(&base_url, &body)).await {
+                let result = match tokio::time::timeout(timeout, qwen_proxy(&base_url, &body)).await
+                {
                     Ok(result) => result,
                     Err(_) => Err(RunError::Timeout),
+                };
+                Ended {
+                    result,
+                    grok_session: None,
                 }
             }
             Runner::GrokCli {
@@ -96,7 +114,11 @@ impl Runner {
                 workdir,
                 max_turns_approved,
                 trusted_senders,
+                allow_dirs,
+                allow_rules,
             } => {
+                let scoped = turns.approved == Some(true)
+                    && trusted_senders.iter().any(|sender| sender == turns.from);
                 let max_turns = grok_turns(
                     turns.approved,
                     turns.from,
@@ -104,15 +126,35 @@ impl Runner {
                     *max_turns_approved,
                     trusted_senders,
                 );
-                grok_cli(bin, workdir, body, max_turns, timeout).await
+                grok_cli(
+                    bin,
+                    workdir,
+                    body,
+                    max_turns,
+                    timeout,
+                    scoped,
+                    GrokAllow {
+                        dirs: allow_dirs,
+                        rules: allow_rules,
+                    },
+                )
+                .await
             }
             // The switch bounds its own waits (health timeout, systemctl
             // timeouts). Cutting it off midway could leave the unit stopped.
-            Runner::LlamaSwitch(switch) => switch.run(body, turns.approved, turns.from).await,
+            Runner::LlamaSwitch(switch) => Ended {
+                result: switch.run(body, turns.approved, turns.from).await,
+                grok_session: None,
+            },
             Runner::Func(f) => {
-                match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await {
+                let result = match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await
+                {
                     Ok(result) => result,
                     Err(_) => Err(RunError::Timeout),
+                };
+                Ended {
+                    result,
+                    grok_session: None,
                 }
             }
         }
@@ -215,20 +257,130 @@ async fn grok_cli(
     body: &str,
     max_turns: u32,
     timeout: Duration,
-) -> Result<String, RunError> {
+    scoped: bool,
+    allow: GrokAllow<'_>,
+) -> Ended {
     let dir = Path::new(workdir);
     if !dir.is_dir() {
-        return Err(RunError::Failed("grok workdir is not a directory"));
+        return Ended {
+            result: Err(RunError::Failed("grok workdir is not a directory")),
+            grok_session: None,
+        };
     }
+    let session_id = match new_session_id() {
+        Ok(id) => id,
+        Err(err) => {
+            return Ended {
+                result: Err(err),
+                grok_session: None,
+            };
+        }
+    };
     let path = std::env::temp_dir().join(format!(
         "vault-doorbell-{}-{}.txt",
         std::process::id(),
         now_nonce()
     ));
-    std::fs::write(&path, body).map_err(|_| RunError::Failed("could not write the grok prompt"))?;
-    let result = grok_cli_file(bin, dir, &path, max_turns, timeout).await;
+    if std::fs::write(&path, body).is_err() {
+        return Ended {
+            result: Err(RunError::Failed("could not write the grok prompt")),
+            grok_session: None,
+        };
+    }
+    let result = grok_cli_file(GrokChild {
+        bin,
+        workdir: dir,
+        prompt: &path,
+        max_turns,
+        timeout,
+        scoped,
+        allow,
+        session_id: &session_id,
+    })
+    .await;
     let _ = std::fs::remove_file(&path);
     result
+}
+
+fn new_session_id() -> Result<String, RunError> {
+    let mut bytes = [0u8; 16];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|_| RunError::Failed("could not choose a grok session id"))?;
+    std::io::Read::read_exact(&mut file, &mut bytes)
+        .map_err(|_| RunError::Failed("could not choose a grok session id"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    ))
+}
+
+/// Argv after the grok binary. The prompt file path is included. The
+/// prompt body is not.
+fn grok_argv(
+    workdir: &Path,
+    prompt: &Path,
+    max_turns: u32,
+    session_id: &str,
+    scoped: bool,
+    allow: GrokAllow<'_>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--cwd".into(),
+        workdir.display().to_string(),
+        "--output-format".into(),
+        "plain".into(),
+        "--no-alt-screen".into(),
+        "--permission-mode".into(),
+        if scoped { "dontAsk" } else { "default" }.into(),
+        "--no-memory".into(),
+        "--session-id".into(),
+        session_id.into(),
+        "--max-turns".into(),
+        max_turns.max(1).to_string(),
+    ];
+    if scoped {
+        for rule in approved_allow_rules(allow.dirs, allow.rules) {
+            args.push("--allow".into());
+            args.push(rule);
+        }
+    }
+    args.push("--prompt-file".into());
+    args.push(prompt.display().to_string());
+    args
+}
+
+/// `git*` matches `git -C ...`. `git *` does not, on grok 1.0.92.
+fn approved_allow_rules(dirs: &[String], extra: &[String]) -> Vec<String> {
+    let mut rules = vec![
+        "Bash(git*)".into(),
+        "Bash(cargo*)".into(),
+        "Bash(systemctl --user status vault-events-agent)".into(),
+        "Bash(systemctl --user restart vault-events-agent)".into(),
+    ];
+    for dir in dirs {
+        let dir = dir.trim_end_matches('/');
+        rules.push(format!("Edit({dir}/**)"));
+        rules.push(format!("Write({dir}/**)"));
+    }
+    rules.extend_from_slice(extra);
+    rules
 }
 
 fn now_nonce() -> u64 {
@@ -237,51 +389,78 @@ fn now_nonce() -> u64 {
     N.fetch_add(1, Ordering::Relaxed)
 }
 
-async fn grok_cli_file(
-    bin: &str,
-    workdir: &Path,
-    prompt: &Path,
+#[derive(Clone, Copy)]
+struct GrokAllow<'a> {
+    dirs: &'a [String],
+    rules: &'a [String],
+}
+
+struct GrokChild<'a> {
+    bin: &'a str,
+    workdir: &'a Path,
+    prompt: &'a Path,
     max_turns: u32,
     timeout: Duration,
-) -> Result<String, RunError> {
-    let turns = max_turns.max(1).to_string();
-    let mut child = tokio::process::Command::new(bin)
+    scoped: bool,
+    allow: GrokAllow<'a>,
+    session_id: &'a str,
+}
+
+async fn grok_cli_file(child_spec: GrokChild<'_>) -> Ended {
+    let GrokChild {
+        bin,
+        workdir,
+        prompt,
+        max_turns,
+        timeout,
+        scoped,
+        allow,
+        session_id,
+    } = child_spec;
+    let args = grok_argv(workdir, prompt, max_turns, session_id, scoped, allow);
+    let mut child = match tokio::process::Command::new(bin)
         .current_dir(workdir)
-        .arg("--cwd")
-        .arg(workdir)
-        .arg("--output-format")
-        .arg("plain")
-        .arg("--no-alt-screen")
-        .arg("--permission-mode")
-        .arg("default")
-        .arg("--no-memory")
-        .arg("--max-turns")
-        .arg(&turns)
-        .arg("--prompt-file")
-        .arg(prompt)
+        .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| RunError::Failed("could not start grok"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or(RunError::Failed("could not read grok output"))?;
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return Ended {
+                result: Err(RunError::Failed("could not start grok")),
+                grok_session: None,
+            };
+        }
+    };
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            kill_child(&mut child).await;
+            return Ended {
+                result: Err(RunError::Failed("could not read grok output")),
+                grok_session: Some(session_id.to_string()),
+            };
+        }
+    };
     let mut stderr = child.stderr.take();
     let drain = tokio::spawn(async move {
+        let mut collected = Vec::new();
         if let Some(err) = stderr.as_mut() {
             let mut sink = [0u8; 4096];
-            let mut total = 0usize;
             loop {
                 let n = AsyncReadExt::read(err, &mut sink).await.unwrap_or(0);
-                if n == 0 || total > 65_536 {
+                if n == 0 || collected.len() >= 65_536 {
                     break;
                 }
-                total += n;
+                let room = 65_536 - collected.len();
+                let take = n.min(room);
+                collected.extend_from_slice(&sink[..take]);
             }
         }
+        collected
     });
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
@@ -292,7 +471,10 @@ async fn grok_cli_file(
             () = &mut deadline => {
                 drain.abort();
                 kill_child(&mut child).await;
-                return Err(RunError::Failed("timeout"));
+                return Ended {
+                    result: Err(RunError::Failed("timeout")),
+                    grok_session: Some(session_id.to_string()),
+                };
             }
             read = stdout.read(&mut tmp) => {
                 let n = match read {
@@ -300,7 +482,10 @@ async fn grok_cli_file(
                     Err(_) => {
                         drain.abort();
                         kill_child(&mut child).await;
-                        return Err(RunError::Failed("could not read grok output"));
+                        return Ended {
+                            result: Err(RunError::Failed("could not read grok output")),
+                            grok_session: Some(session_id.to_string()),
+                        };
                     }
                 };
                 if n == 0 {
@@ -309,7 +494,10 @@ async fn grok_cli_file(
                 if buf.len() + n > 1_048_576 {
                     drain.abort();
                     kill_child(&mut child).await;
-                    return Err(RunError::Failed("grok output is too large"));
+                    return Ended {
+                        result: Err(RunError::Failed("grok output is too large")),
+                        grok_session: Some(session_id.to_string()),
+                    };
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
@@ -319,25 +507,61 @@ async fn grok_cli_file(
         () = &mut deadline => {
             drain.abort();
             kill_child(&mut child).await;
-            return Err(RunError::Failed("timeout"));
+            return Ended {
+                result: Err(RunError::Failed("timeout")),
+                grok_session: Some(session_id.to_string()),
+            };
         }
         status = child.wait() => {
-            status.map_err(|_| RunError::Failed("could not wait for grok"))?
+            match status {
+                Ok(status) => status,
+                Err(_) => {
+                    drain.abort();
+                    return Ended {
+                        result: Err(RunError::Failed("could not wait for grok")),
+                        grok_session: Some(session_id.to_string()),
+                    };
+                }
+            }
         }
     };
-    drain.abort();
+    let err_bytes = drain.await.unwrap_or_default();
     let text = String::from_utf8_lossy(&buf).trim().to_string();
-    if status.success() && !text.is_empty() {
+    let stderr = String::from_utf8_lossy(&err_bytes);
+    finish_grok(status.success(), text, &stderr, session_id)
+}
+
+fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> Ended {
+    let grok_session = Some(session_id.to_string());
+    if stderr.contains("headless run cannot ask for approval") {
+        let result = if text.is_empty() {
+            Err(RunError::Failed("permission cancelled"))
+        } else {
+            Err(RunError::Partial {
+                reason: "permission cancelled",
+                text,
+            })
+        };
+        return Ended {
+            result,
+            grok_session,
+        };
+    }
+    let result = if success && !text.is_empty() {
         Ok(text)
     } else if !text.is_empty() {
         Err(RunError::Partial {
             reason: "grok exited with an error",
             text,
         })
-    } else if status.success() {
+    } else if success {
         Err(RunError::Failed("grok returned no message"))
     } else {
         Err(RunError::Failed("grok exited with an error"))
+    };
+    Ended {
+        result,
+        grok_session,
     }
 }
 
@@ -444,8 +668,10 @@ mod tests {
             workdir: work.to_string_lossy().into_owned(),
             max_turns_approved: 30,
             trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: vec!["Bash(timedatectl*)".into()],
         };
-        let result = runner
+        let ended = runner
             .run_job(
                 "Who is Simon?",
                 Duration::from_secs(10),
@@ -455,14 +681,21 @@ mod tests {
                     max_turns: Some(12),
                 },
             )
-            .await
-            .unwrap();
-        assert_eq!(result, "Who is Simon?");
+            .await;
+        assert_eq!(ended.result.unwrap(), "Who is Simon?");
+        let session = ended.grok_session.expect("session id");
         let args = std::fs::read_to_string(&log).unwrap();
         assert!(args.contains("--permission-mode\ndefault\n"), "{args}");
         assert!(args.contains("--max-turns\n1\n"), "{args}");
         assert!(args.contains("--no-memory\n"), "{args}");
         assert!(args.contains("--prompt-file\n"), "{args}");
+        assert!(
+            args.contains(&format!("--session-id\n{session}\n")),
+            "{args}"
+        );
+        assert!(!args.contains("--allow\n"), "{args}");
+        assert!(!args.contains("--add-dir\n"), "{args}");
+        assert!(!args.contains("timedatectl"), "{args}");
         assert!(!args.contains("Who is Simon?"), "{args}");
         assert!(!args.contains("--always-approve"), "{args}");
         let mut prev = "";
@@ -493,13 +726,22 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         // The script exits 0 before echoing, so the runner sees an empty
         // success. The argv file is what this test checks.
+        let repo = dir.path().join("repo");
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&vault).unwrap();
         let runner = Runner::GrokCli {
             bin: bin.to_string_lossy().into_owned(),
             workdir: work.to_string_lossy().into_owned(),
             max_turns_approved: 30,
             trusted_senders: trusted(),
+            allow_dirs: vec![repo.display().to_string(), vault.display().to_string()],
+            allow_rules: vec![
+                "Bash(timedatectl*)".into(),
+                "Read(/home/pawel/models/**)".into(),
+            ],
         };
-        let err = runner
+        let ended = runner
             .run_job(
                 "ping",
                 Duration::from_secs(10),
@@ -509,11 +751,80 @@ mod tests {
                     max_turns: None,
                 },
             )
-            .await
-            .unwrap_err();
-        assert_eq!(err, RunError::Failed("grok returned no message"));
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Failed("grok returned no message")
+        );
+        let session = ended.grok_session.expect("session id");
         let args = std::fs::read_to_string(&log).unwrap();
         assert!(args.contains("--max-turns\n30\n"), "{args}");
+        assert!(args.contains("--permission-mode\ndontAsk\n"), "{args}");
+        assert!(
+            args.contains(&format!("--session-id\n{session}\n")),
+            "{args}"
+        );
+        assert!(args.contains("--allow\nBash(git*)\n"), "{args}");
+        assert!(args.contains("--allow\nBash(cargo*)\n"), "{args}");
+        assert!(!args.contains("Bash(git *)"), "{args}");
+        assert!(!args.contains("Bash(cargo *)"), "{args}");
+        assert!(
+            args.contains("--allow\nBash(systemctl --user status vault-events-agent)\n"),
+            "{args}"
+        );
+        assert!(
+            args.contains("--allow\nBash(systemctl --user restart vault-events-agent)\n"),
+            "{args}"
+        );
+        assert!(args.contains("--allow\nBash(timedatectl*)\n"), "{args}");
+        assert!(
+            args.contains("--allow\nRead(/home/pawel/models/**)\n"),
+            "{args}"
+        );
+        assert!(!args.contains("--add-dir\n"), "{args}");
+        assert!(
+            args.contains(&format!("--allow\nEdit({}/**)\n", repo.display())),
+            "{args}"
+        );
+        assert!(
+            args.contains(&format!("--allow\nWrite({}/**)\n", vault.display())),
+            "{args}"
+        );
+        assert!(!args.contains("--always-approve"), "{args}");
+        assert!(!args.contains("bypassPermissions"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn headless_permission_cancel_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "cancel",
+            "#!/bin/sh\necho 'I will sync the vault first'\necho 'permission required: Execute find was not run, as a headless run cannot ask for approval' >&2\nexit 0\n",
+        );
+        let ended = grok_cli(
+            bin.to_str().unwrap(),
+            work.to_str().unwrap(),
+            "ping",
+            30,
+            Duration::from_secs(10),
+            true,
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
+        )
+        .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "permission cancelled",
+                text: "I will sync the vault first".into(),
+            }
+        );
+        assert!(ended.grok_session.is_some());
     }
 
     #[tokio::test]
@@ -532,8 +843,14 @@ mod tests {
             "ping",
             1,
             Duration::from_secs(10),
+            false,
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
+        .result
         .unwrap_err();
         assert_eq!(
             err,
@@ -549,8 +866,14 @@ mod tests {
             "ping",
             1,
             Duration::from_secs(10),
+            false,
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
+        .result
         .unwrap_err();
         assert_eq!(err, RunError::Failed("grok returned no message"));
         let missing = grok_cli(
@@ -559,8 +882,14 @@ mod tests {
             "ping",
             1,
             Duration::from_secs(10),
+            false,
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
+        .result
         .unwrap_err();
         assert_eq!(missing, RunError::Failed("could not start grok"));
         let bad = grok_cli(
@@ -569,8 +898,14 @@ mod tests {
             "ping",
             1,
             Duration::from_secs(10),
+            false,
+            GrokAllow {
+                dirs: &[],
+                rules: &[],
+            },
         )
         .await
+        .result
         .unwrap_err();
         assert_eq!(bad, RunError::Failed("grok workdir is not a directory"));
     }
@@ -594,10 +929,13 @@ mod tests {
             workdir: work.to_string_lossy().into_owned(),
             max_turns_approved: 30,
             trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
         };
         let err = runner
             .run("ping", Duration::from_millis(500))
             .await
+            .result
             .unwrap_err();
         assert_eq!(err, RunError::Failed("timeout"));
         let pid = std::fs::read_to_string(&pidfile)
