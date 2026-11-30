@@ -14,6 +14,7 @@ use vault_common::session::BoxError;
 
 use crate::keys::is_slug;
 use crate::plan::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
+use crate::runner::GrokPermission;
 
 /// One worker. `proxy_url` is the Qwen chat proxy. It is empty for Grok.
 #[derive(Debug, Clone)]
@@ -93,6 +94,9 @@ pub struct GrokWorker {
     pub allow_dirs: Vec<String>,
     /// Extra `--allow` rules for an approved trusted run.
     pub allow_rules: Vec<String>,
+    /// `VAULT_DOORBELL_GROK_PERMISSION_MODE`: `restricted` (default) or
+    /// `full`. Applies to approved runs from trusted senders only.
+    pub permission: GrokPermission,
 }
 
 const KEYS: &[&str] = &[
@@ -111,6 +115,7 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_TRUSTED_SENDERS",
     "VAULT_DOORBELL_GROK_ALLOW_DIRS",
     "VAULT_DOORBELL_GROK_ALLOW_RULES",
+    "VAULT_DOORBELL_GROK_PERMISSION_MODE",
 ];
 
 pub fn load() -> Result<Option<Host>, BoxError> {
@@ -237,6 +242,18 @@ fn grok_worker(
         Ok(list) => list,
         Err(err) => return (None, Some(err)),
     };
+    let permission = match file.get("VAULT_DOORBELL_GROK_PERMISSION_MODE") {
+        None => GrokPermission::Restricted,
+        Some(text) => match GrokPermission::parse(text) {
+            Some(mode) => mode,
+            None => {
+                return (
+                    None,
+                    Some("VAULT_DOORBELL_GROK_PERMISSION_MODE must be restricted or full".into()),
+                );
+            }
+        },
+    };
     (
         Some(GrokWorker {
             settings: Settings {
@@ -253,6 +270,7 @@ fn grok_worker(
             trusted_senders,
             allow_dirs,
             allow_rules,
+            permission,
         }),
         None,
     )
@@ -612,5 +630,33 @@ mod tests {
         assert!(
             parse_allow_rules(Some("Bash(/home/pawel/.local/bin/vault-events llama *)")).is_ok()
         );
+    }
+
+    #[test]
+    fn grok_permission_mode_defaults_to_restricted_and_rejects_typos() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(grok.permission, GrokPermission::Restricted);
+        map.insert("VAULT_DOORBELL_GROK_PERMISSION_MODE".into(), "full".into());
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(grok.permission, GrokPermission::Full);
+        map.insert(
+            "VAULT_DOORBELL_GROK_PERMISSION_MODE".into(),
+            "restricted".into(),
+        );
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(grok.permission, GrokPermission::Restricted);
+        for bad in ["yolo", "Full", "bypassPermissions"] {
+            map.insert("VAULT_DOORBELL_GROK_PERMISSION_MODE".into(), bad.into());
+            let host = host_from(&map).unwrap().unwrap();
+            assert!(host.grok.is_none(), "{bad}");
+            assert!(host.grok_skip.unwrap().contains("PERMISSION_MODE"), "{bad}");
+            assert_eq!(host.qwen.worker_id, "towerx-qwen");
+        }
     }
 }

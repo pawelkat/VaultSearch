@@ -4,8 +4,13 @@
 //!
 //! [`Runner::GrokCli`] starts `grok` with the prompt in a temp file.
 //! `--max-turns` is 1 unless the request is approved and `from` is a
-//! trusted sender. An approved run uses `--permission-mode dontAsk`
-//! and a fixed allow list. Any other run stays on `default`.
+//! trusted sender. An approved trusted run uses `--permission-mode
+//! dontAsk` and a fixed allow list ([`GrokPermission::Restricted`], the
+//! default), or `--permission-mode bypassPermissions` and no allow list
+//! ([`GrokPermission::Full`], set by `VAULT_DOORBELL_GROK_PERMISSION_MODE`).
+//! Any other run stays on `default`. A restricted run that hits a refusal
+//! is resumed once in the same session with a fixed prompt, so it can
+//! record the refusal (for example, mark its task note blocked).
 //! Stderr that says a headless run cannot ask for approval is
 //! `permission cancelled`, not success. A deadline kills that child
 //! and returns [`RunError::Failed`] with reason `timeout`.
@@ -59,8 +64,33 @@ pub enum Runner {
         allow_dirs: Vec<String>,
         /// Extra `--allow` rules for an approved trusted run only.
         allow_rules: Vec<String>,
+        /// What an approved trusted run may do.
+        permission: GrokPermission,
     },
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
+}
+
+/// Permission policy for approved runs from trusted senders. Unapproved
+/// or untrusted runs always stay on `--permission-mode default` with
+/// `--max-turns 1`, whatever this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrokPermission {
+    /// `--permission-mode dontAsk` plus the allow list.
+    #[default]
+    Restricted,
+    /// `--permission-mode bypassPermissions`, no allow list: everything an
+    /// interactive session could do.
+    Full,
+}
+
+impl GrokPermission {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "" | "restricted" => Some(Self::Restricted),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +141,7 @@ impl Runner {
                 trusted_senders,
                 allow_dirs,
                 allow_rules,
+                permission,
             } => {
                 let scoped = turns.approved == Some(true)
                     && trusted_senders.iter().any(|sender| sender == turns.from);
@@ -131,6 +162,7 @@ impl Runner {
                     GrokAllow {
                         dirs: allow_dirs,
                         rules: allow_rules,
+                        permission: *permission,
                     },
                 )
                 .await
@@ -276,7 +308,8 @@ async fn grok_cli(
             grok_session: None,
         };
     }
-    let result = grok_cli_file(GrokChild {
+    let started = std::time::Instant::now();
+    let (first, refusal) = grok_cli_file(GrokChild {
         bin,
         workdir: dir,
         prompt: &path,
@@ -288,7 +321,78 @@ async fn grok_cli(
     })
     .await;
     let _ = std::fs::remove_file(&path);
-    result
+    let Some(refusal) = refusal else {
+        return first;
+    };
+    if !scoped || allow.permission != GrokPermission::Restricted {
+        return first;
+    }
+    let left = timeout.saturating_sub(started.elapsed());
+    if left < Duration::from_secs(20) {
+        return first;
+    }
+    // One fixed follow-up turn in the same session. The request body is
+    // not repeated; the refusal line comes from grok's own stderr.
+    let follow_up = recovery_prompt(&refusal);
+    let path2 = path.with_extension("recover.txt");
+    if std::fs::write(&path2, follow_up).is_err() {
+        return first;
+    }
+    let (second, _) = grok_cli_file(GrokChild {
+        bin,
+        workdir: dir,
+        prompt: &path2,
+        max_turns: max_turns.min(RECOVERY_TURNS),
+        timeout: left,
+        scoped,
+        allow,
+        session_id: &session_id,
+    })
+    .await;
+    let _ = std::fs::remove_file(&path2);
+    merge_recovery(first, second)
+}
+
+/// Turn budget for the one follow-up after a refusal.
+const RECOVERY_TURNS: u32 = 8;
+
+fn recovery_prompt(refusal: &str) -> String {
+    let line: String = refusal.chars().take(400).collect();
+    format!(
+        "The permission policy refused your last tool call and ended that turn:\n\n{line}\n\n\
+         Do not retry it, and do not work around it with another tool, path or command. \
+         If you are working from a vault task note, set its status to blocked and write \
+         into its ## Result the step and the exact command that was refused, plus what \
+         was already done. Then reply with a short summary."
+    )
+}
+
+/// The callback stays `Error` with reason `permission cancelled`. The
+/// text of both turns goes into the result note.
+fn merge_recovery(first: Ended, second: Ended) -> Ended {
+    let first_text = match &first.result {
+        Err(RunError::Partial { text, .. }) => text.clone(),
+        _ => String::new(),
+    };
+    let second_text = match second.result {
+        Ok(text) | Err(RunError::Partial { text, .. }) => text,
+        Err(_) => String::new(),
+    };
+    if second_text.is_empty() {
+        return first;
+    }
+    let text = if first_text.is_empty() {
+        format!("(after a permission refusal)\n\n{second_text}")
+    } else {
+        format!("{first_text}\n\n(after a permission refusal)\n\n{second_text}")
+    };
+    Ended {
+        result: Err(RunError::Partial {
+            reason: "permission cancelled",
+            text,
+        }),
+        grok_session: first.grok_session,
+    }
 }
 
 fn new_session_id() -> Result<String, RunError> {
@@ -337,14 +441,19 @@ fn grok_argv(
         "plain".into(),
         "--no-alt-screen".into(),
         "--permission-mode".into(),
-        if scoped { "dontAsk" } else { "default" }.into(),
+        match (scoped, allow.permission) {
+            (false, _) => "default",
+            (true, GrokPermission::Restricted) => "dontAsk",
+            (true, GrokPermission::Full) => "bypassPermissions",
+        }
+        .into(),
         "--no-memory".into(),
         "--session-id".into(),
         session_id.into(),
         "--max-turns".into(),
         max_turns.max(1).to_string(),
     ];
-    if scoped {
+    if scoped && allow.permission == GrokPermission::Restricted {
         for rule in approved_allow_rules(allow.dirs, allow.rules) {
             args.push("--allow".into());
             args.push(rule);
@@ -382,6 +491,7 @@ fn now_nonce() -> u64 {
 struct GrokAllow<'a> {
     dirs: &'a [String],
     rules: &'a [String],
+    permission: GrokPermission,
 }
 
 struct GrokChild<'a> {
@@ -395,7 +505,14 @@ struct GrokChild<'a> {
     session_id: &'a str,
 }
 
-async fn grok_cli_file(child_spec: GrokChild<'_>) -> Ended {
+/// Also returns grok's refusal line when a tool call was refused.
+async fn grok_cli_file(child_spec: GrokChild<'_>) -> (Ended, Option<String>) {
+    let mut refusal = None;
+    let ended = grok_cli_run(child_spec, &mut refusal).await;
+    (ended, refusal)
+}
+
+async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -> Ended {
     let GrokChild {
         bin,
         workdir,
@@ -517,12 +634,23 @@ async fn grok_cli_file(child_spec: GrokChild<'_>) -> Ended {
     let err_bytes = drain.await.unwrap_or_default();
     let text = String::from_utf8_lossy(&buf).trim().to_string();
     let stderr = String::from_utf8_lossy(&err_bytes);
+    *refusal = refusal_line(&stderr);
     finish_grok(status.success(), text, &stderr, session_id)
 }
 
+/// The stderr line grok prints when a headless run refused a tool call.
+fn refusal_line(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .find(|line| line.contains(HEADLESS_REFUSAL))
+        .map(|line| line.trim().to_string())
+}
+
+const HEADLESS_REFUSAL: &str = "headless run cannot ask for approval";
+
 fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> Ended {
     let grok_session = Some(session_id.to_string());
-    if stderr.contains("headless run cannot ask for approval") {
+    if stderr.contains(HEADLESS_REFUSAL) {
         let result = if text.is_empty() {
             Err(RunError::Failed("permission cancelled"))
         } else {
@@ -659,6 +787,7 @@ mod tests {
             trusted_senders: trusted(),
             allow_dirs: Vec::new(),
             allow_rules: vec!["Bash(timedatectl*)".into()],
+            permission: GrokPermission::Restricted,
         };
         let ended = runner
             .run_job(
@@ -729,6 +858,7 @@ mod tests {
                 "Bash(timedatectl*)".into(),
                 "Read(/home/pawel/models/**)".into(),
             ],
+            permission: GrokPermission::Restricted,
         };
         let ended = runner
             .run_job(
@@ -799,10 +929,11 @@ mod tests {
             "ping",
             30,
             Duration::from_secs(10),
-            true,
+            false,
             GrokAllow {
                 dirs: &[],
                 rules: &[],
+                permission: GrokPermission::Restricted,
             },
         )
         .await;
@@ -836,6 +967,7 @@ mod tests {
             GrokAllow {
                 dirs: &[],
                 rules: &[],
+                permission: GrokPermission::Restricted,
             },
         )
         .await
@@ -859,6 +991,7 @@ mod tests {
             GrokAllow {
                 dirs: &[],
                 rules: &[],
+                permission: GrokPermission::Restricted,
             },
         )
         .await
@@ -875,6 +1008,7 @@ mod tests {
             GrokAllow {
                 dirs: &[],
                 rules: &[],
+                permission: GrokPermission::Restricted,
             },
         )
         .await
@@ -891,6 +1025,7 @@ mod tests {
             GrokAllow {
                 dirs: &[],
                 rules: &[],
+                permission: GrokPermission::Restricted,
             },
         )
         .await
@@ -920,6 +1055,7 @@ mod tests {
             trusted_senders: trusted(),
             allow_dirs: Vec::new(),
             allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
         };
         let err = runner
             .run("ping", Duration::from_millis(500))
@@ -936,5 +1072,190 @@ mod tests {
             !Path::new(&format!("/proc/{pid}")).exists(),
             "child {pid} still running"
         );
+    }
+
+    fn logging_grok(dir: &Path, log: &Path) -> std::path::PathBuf {
+        // Appends one block per call: the argv, then the prompt file text.
+        // The first call refuses a command; later calls answer normally.
+        script(
+            dir,
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\nprev=\nfile=\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--prompt-file\" ]; then file=$a; fi\n  prev=$a\ndone\n{{ echo '=== call'; printf '%s\\n' \"$@\"; echo '--- prompt'; cat \"$file\"; echo; }} >> '{log}'\nif [ ! -f '{log}.seen' ]; then\n  : > '{log}.seen'\n  echo 'Step 3: backing up the binary'\n  echo 'permission required: Execute cp -p /a /b was not run, as a headless run cannot ask for approval' >&2\n  exit 0\nfi\necho 'Marked the note blocked at step 3'\nexit 0\n",
+                log = log.display()
+            ),
+        )
+    }
+
+    fn grok_runner(bin: &Path, work: &Path, permission: GrokPermission) -> Runner {
+        Runner::GrokCli {
+            bin: bin.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 30,
+            trusted_senders: trusted(),
+            allow_dirs: vec!["/home/pawel/Obsidian/Vault".into()],
+            allow_rules: vec!["Bash(timedatectl*)".into()],
+            permission,
+        }
+    }
+
+    fn calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .split("=== call\n")
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn full_mode_bypasses_only_for_approved_trusted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let log = dir.path().join("args.txt");
+        let bin = script(
+            dir.path(),
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\n{{ echo '=== call'; printf '%s\\n' \"$@\"; }} >> '{}'\necho done\nexit 0\n",
+                log.display()
+            ),
+        );
+        let runner = grok_runner(&bin, &work, GrokPermission::Full);
+        let cases: [(Option<bool>, &str); 3] = [
+            (Some(true), "koder"),
+            (None, "koder"),
+            (Some(true), "grok-bot"),
+        ];
+        for (approved, from) in cases {
+            let ended = runner
+                .run_job(
+                    "ping",
+                    Duration::from_secs(10),
+                    TurnContext {
+                        approved,
+                        from,
+                        max_turns: None,
+                    },
+                )
+                .await;
+            assert_eq!(ended.result.unwrap(), "done");
+        }
+        let calls = calls(&log);
+        assert_eq!(calls.len(), 3);
+        let full = &calls[0];
+        assert!(
+            full.contains("--permission-mode\nbypassPermissions\n"),
+            "{full}"
+        );
+        assert!(full.contains("--max-turns\n30\n"), "{full}");
+        assert!(!full.contains("--allow\n"), "{full}");
+        assert!(!full.contains("dontAsk"), "{full}");
+        for other in &calls[1..] {
+            assert!(other.contains("--permission-mode\ndefault\n"), "{other}");
+            assert!(other.contains("--max-turns\n1\n"), "{other}");
+            assert!(!other.contains("--allow\n"), "{other}");
+            assert!(!other.contains("bypassPermissions"), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_refusal_is_resumed_once_in_the_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let log = dir.path().join("calls.txt");
+        let bin = logging_grok(dir.path(), &log);
+        let runner = grok_runner(&bin, &work, GrokPermission::Restricted);
+        let ended = runner
+            .run_job(
+                "Run the deploy note",
+                Duration::from_secs(60),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        let session = ended.grok_session.clone().expect("session id");
+        match ended.result.unwrap_err() {
+            RunError::Partial { reason, text } => {
+                assert_eq!(reason, "permission cancelled");
+                assert!(text.starts_with("Step 3: backing up the binary"), "{text}");
+                assert!(text.contains("(after a permission refusal)"), "{text}");
+                assert!(
+                    text.ends_with("Marked the note blocked at step 3"),
+                    "{text}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let calls = calls(&log);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        for call in &calls {
+            assert!(
+                call.contains(&format!("--session-id\n{session}\n")),
+                "{call}"
+            );
+            assert!(call.contains("--permission-mode\ndontAsk\n"), "{call}");
+            assert!(call.contains("--allow\nBash(timedatectl*)\n"), "{call}");
+        }
+        assert!(calls[0].contains("--max-turns\n30\n"));
+        assert!(calls[0].contains("Run the deploy note"));
+        let second = &calls[1];
+        assert!(
+            second.contains(&format!("--max-turns\n{RECOVERY_TURNS}\n")),
+            "{second}"
+        );
+        assert!(!second.contains("Run the deploy note"), "{second}");
+        assert!(
+            second.contains("Execute cp -p /a /b was not run"),
+            "{second}"
+        );
+        assert!(second.contains("set its status to blocked"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn unapproved_refusal_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let log = dir.path().join("calls.txt");
+        let bin = logging_grok(dir.path(), &log);
+        let runner = grok_runner(&bin, &work, GrokPermission::Restricted);
+        let ended = runner
+            .run_job(
+                "ping",
+                Duration::from_secs(30),
+                TurnContext {
+                    approved: None,
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "permission cancelled",
+                text: "Step 3: backing up the binary".into(),
+            }
+        );
+        assert_eq!(calls(&log).len(), 1);
+    }
+
+    #[test]
+    fn permission_mode_values() {
+        assert_eq!(GrokPermission::parse(""), Some(GrokPermission::Restricted));
+        assert_eq!(
+            GrokPermission::parse("restricted"),
+            Some(GrokPermission::Restricted)
+        );
+        assert_eq!(GrokPermission::parse(" full "), Some(GrokPermission::Full));
+        assert_eq!(GrokPermission::parse("Full"), None);
+        assert_eq!(GrokPermission::parse("bypass"), None);
+        assert_eq!(GrokPermission::default(), GrokPermission::Restricted);
     }
 }

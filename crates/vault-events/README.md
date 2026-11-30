@@ -343,7 +343,17 @@ Zenoh session.
   approved trusted run, separated by `;`. Each rule is `Bash(...)`,
   `Edit(...)`, `Write(...)`, or `Read(...)`. `Bash(*)`, `Bash(sudo*)`, and
   `Bash(rm*)` are rejected. Unapproved runs stay on `default` and
-  `--max-turns` 1 and do not receive allow rules. The turn budget is
+  `--max-turns` 1 and do not receive allow rules. `VAULT_DOORBELL_GROK_PERMISSION_MODE`
+  is `restricted` (the default: `dontAsk` plus the allow list above) or
+  `full`. With `full`, an approved run from a trusted sender gets
+  `--permission-mode bypassPermissions` and no `--allow` rules, so it can do
+  whatever an interactive session can. Unapproved or untrusted runs are not
+  affected. When a restricted run's tool call is refused, grok ends the turn;
+  the runner then resumes the same session once (at most 8 turns, within the
+  remaining timeout) with a fixed prompt that names the refused command and
+  asks the model to record it (for example, mark its task note blocked). The
+  callback stays `Error` with reason `permission cancelled`, and the result
+  note holds the text of both turns. The turn budget is
   `VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED` (default 30). A request `maxTurns`
   may lower the budget and never raise it.
   `VAULT_DOORBELL_GROK_TIMEOUT_SECS` defaults to 1800 and is still capped at
