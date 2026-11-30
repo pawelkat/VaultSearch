@@ -86,6 +86,14 @@ mod tests {
         assert!(validate_worker(&bare).is_err());
 
         validate_request(&request("Now")).unwrap();
+        let mut capped = request("Now");
+        capped["maxTurns"] = json!(4);
+        capped["approved"] = json!(true);
+        validate_request(&capped).unwrap();
+        capped["maxTurns"] = json!(0);
+        assert!(validate_request(&capped).is_err(), "maxTurns must be >= 1");
+        capped["maxTurns"] = json!(1);
+        validate_request(&capped).unwrap();
         let mut at = request("At");
         assert!(validate_request(&at).is_err(), "At without at and onMiss");
         at["at"] = json!("2026-11-29T12:00:00Z");

@@ -85,6 +85,10 @@ pub struct GrokWorker {
     pub settings: Settings,
     pub bin: String,
     pub workdir: String,
+    /// `--max-turns` when the request is approved and `from` is trusted.
+    pub max_turns_approved: u32,
+    /// Request `from` values that may use `max_turns_approved`.
+    pub trusted_senders: Vec<String>,
 }
 
 const KEYS: &[&str] = &[
@@ -99,6 +103,8 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_WORKDIR",
     "VAULT_DOORBELL_GROK_BIN",
     "VAULT_DOORBELL_GROK_TIMEOUT_SECS",
+    "VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED",
+    "VAULT_DOORBELL_GROK_TRUSTED_SENDERS",
 ];
 
 pub fn load() -> Result<Option<Host>, BoxError> {
@@ -191,11 +197,25 @@ fn grok_worker(
         .cloned()
         .unwrap_or_else(|| home().join(".grok/bin/grok").to_string_lossy().into_owned());
     let default_timeout = match file.get("VAULT_DOORBELL_GROK_TIMEOUT_SECS") {
-        None => DEFAULT_TIMEOUT,
+        None => DEFAULT_GROK_TIMEOUT,
         Some(text) => match parse_timeout(text) {
             Ok(timeout) => timeout,
             Err(err) => return (None, Some(err)),
         },
+    };
+    let max_turns_approved = match parse_max_turns(
+        file.get("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED")
+            .map(String::as_str),
+    ) {
+        Ok(n) => n,
+        Err(err) => return (None, Some(err)),
+    };
+    let trusted_senders = match parse_trusted(
+        file.get("VAULT_DOORBELL_GROK_TRUSTED_SENDERS")
+            .map(String::as_str),
+    ) {
+        Ok(list) => list,
+        Err(err) => return (None, Some(err)),
     };
     (
         Some(GrokWorker {
@@ -209,9 +229,51 @@ fn grok_worker(
             },
             bin,
             workdir,
+            max_turns_approved,
+            trusted_senders,
         }),
         None,
     )
+}
+
+/// Missing `VAULT_DOORBELL_GROK_TIMEOUT_SECS` uses 30 minutes, not the
+/// Qwen default. A set value is still capped at [`MAX_TIMEOUT`].
+const DEFAULT_GROK_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEFAULT_GROK_MAX_TURNS: u32 = 30;
+
+fn parse_max_turns(text: Option<&str>) -> Result<u32, String> {
+    let Some(text) = text else {
+        return Ok(DEFAULT_GROK_MAX_TURNS);
+    };
+    let n: u32 = text
+        .parse()
+        .map_err(|_| "VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED is not a number".to_string())?;
+    if n < 1 {
+        return Err("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED must be >= 1".into());
+    }
+    Ok(n)
+}
+
+fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(vec!["koder".into()]);
+    };
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let slug = part.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        if !is_slug(slug) {
+            return Err(format!(
+                "VAULT_DOORBELL_GROK_TRUSTED_SENDERS has {slug:?} which is not a slug"
+            ));
+        }
+        if !out.iter().any(|have| have == slug) {
+            out.push(slug.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn parse_timeout(text: &str) -> Result<Duration, String> {
@@ -327,6 +389,8 @@ mod tests {
         assert_eq!(grok.bin, "/usr/bin/grok");
         assert_eq!(grok.workdir, "/tmp/grok-work");
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
+        assert_eq!(grok.max_turns_approved, 30);
+        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
         assert!(grok.settings.proxy_url.is_empty());
         assert!(host.grok_skip.is_none());
 
@@ -335,5 +399,40 @@ mod tests {
         assert!(host.grok.is_none());
         assert_eq!(host.qwen.worker_id, "towerx-qwen");
         assert!(host.grok_skip.unwrap().contains("WORKDIR"));
+    }
+
+    #[test]
+    fn grok_defaults_are_thirty_minutes_thirty_turns_and_koder() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        let host = host_from(&map).unwrap().unwrap();
+        let grok = host.grok.unwrap();
+        assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
+        assert_eq!(grok.max_turns_approved, 30);
+        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+
+        map.insert("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED".into(), "8".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(),
+            "koder, grok-bot".into(),
+        );
+        map.insert("VAULT_DOORBELL_GROK_TIMEOUT_SECS".into(), "1800".into());
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(grok.max_turns_approved, 8);
+        assert_eq!(
+            grok.trusted_senders,
+            vec!["koder".to_string(), "grok-bot".to_string()]
+        );
+        assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
+
+        map.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "Koder".into());
+        let host = host_from(&map).unwrap().unwrap();
+        assert!(host.grok.is_none());
+        assert!(host.qwen.worker_id == "towerx-qwen");
+        assert!(host.grok_skip.unwrap().contains("not a slug"));
     }
 }

@@ -140,6 +140,7 @@ mod tests {
             timeout: None,
             callback: Some("koder".into()),
             approved: None,
+            max_turns: None,
             body: body.into(),
         }
     }

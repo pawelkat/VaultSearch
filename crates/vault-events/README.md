@@ -328,6 +328,18 @@ Zenoh session.
   terminal callbacks on `vault/callback/<bot>`. The request ingress key was
   chosen on TowerX and is **not yet in the vault ontology**; the worker,
   callback, and liveliness keys are. Template: `contrib/vault-doorbell.config.env.example`.
+- **Grok worker** (`VAULT_DOORBELL_GROK_ENABLE=1` in the same file): runner
+  `GrokCli` on that session. The prompt is a temp file. The argv keeps
+  `--permission-mode default`, `--no-memory`, and `--prompt-file`, and does
+  not pass `--always-approve` or `bypassPermissions`. `--max-turns` is 1
+  unless the request has `approved: true` and `from` is in
+  `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`). That budget is
+  `VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED` (default 30). A request `maxTurns`
+  may lower the budget and never raise it.
+  `VAULT_DOORBELL_GROK_TIMEOUT_SECS` defaults to 1800 and is still capped at
+  30 minutes, as is a request `timeout`. When the deadline hits, the grok
+  process is killed and the callback is `Error` with reason `timeout`.
+  Exit 0 publishes `Done`. Any other exit is `Error`.
 - **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
   for the box hub (the agent will also try to start it). A file lock on
   `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.

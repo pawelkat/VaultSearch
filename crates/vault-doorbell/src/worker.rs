@@ -22,7 +22,7 @@ use crate::model::{
 use crate::plan::{plan_for, Plan};
 use crate::policy::runner_allowed;
 use crate::result::{render_note, result_rel, SharedWriter};
-use crate::runner::{RunError, Runner};
+use crate::runner::{RunError, Runner, TurnContext};
 use crate::validate::{validate_callback, validate_request, validate_worker};
 use vault_common::session::BoxError;
 
@@ -225,7 +225,17 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
             if let Err(err) = publish_snapshot(session, live).await {
                 tracing::warn!("doorbell busy snapshot was not published: {err}");
             }
-            let result = runner.run(&req.body, timeout).await;
+            let result = runner
+                .run_job(
+                    &req.body,
+                    timeout,
+                    TurnContext {
+                        approved: req.approved,
+                        from: &req.from,
+                        max_turns: req.max_turns,
+                    },
+                )
+                .await;
             set_status(live, "Idle");
             if let Err(err) = publish_snapshot(session, live).await {
                 tracing::warn!("doorbell idle snapshot was not published: {err}");

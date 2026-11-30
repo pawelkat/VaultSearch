@@ -1,8 +1,14 @@
 //! Run one job. [`Runner::QwenProxy`] posts the body to the host chat
 //! proxy. [`Runner::Func`] is the test double. Neither runner starts a
 //! shell, even when the request is approved.
+//!
+//! [`Runner::GrokCli`] starts `grok` with the prompt in a temp file.
+//! `--max-turns` is 1 unless the request is approved and `from` is a
+//! trusted sender. A deadline kills that child and returns
+//! [`RunError::Failed`] with reason `timeout`.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,19 +16,31 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::process::Child;
 
 pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>;
+
+/// Request fields that decide the grok turn budget. Qwen ignores them.
+pub struct TurnContext<'a> {
+    pub approved: Option<bool>,
+    pub from: &'a str,
+    /// Optional request `maxTurns`. `None` means use the budget.
+    pub max_turns: Option<u32>,
+}
 
 #[derive(Clone)]
 pub enum Runner {
     QwenProxy {
         base_url: String,
     },
-    /// `grok` single-turn. The prompt is a temp file, not an argv, so it
-    /// does not show up in the process list.
+    /// `grok` with a configurable turn budget. The prompt is a temp file,
+    /// not an argv, so it does not show up in the process list.
     GrokCli {
         bin: String,
         workdir: String,
+        /// Used only when `approved` is true and `from` is trusted.
+        max_turns_approved: u32,
+        trusted_senders: Vec<String>,
     },
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
 }
@@ -41,6 +59,24 @@ pub enum RunError {
 
 impl Runner {
     pub async fn run(&self, body: &str, timeout: Duration) -> Result<String, RunError> {
+        self.run_job(
+            body,
+            timeout,
+            TurnContext {
+                approved: None,
+                from: "",
+                max_turns: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn run_job(
+        &self,
+        body: &str,
+        timeout: Duration,
+        turns: TurnContext<'_>,
+    ) -> Result<String, RunError> {
         match self {
             Runner::QwenProxy { base_url } => {
                 let base_url = base_url.clone();
@@ -50,14 +86,20 @@ impl Runner {
                     Err(_) => Err(RunError::Timeout),
                 }
             }
-            Runner::GrokCli { bin, workdir } => {
-                let bin = bin.clone();
-                let workdir = workdir.clone();
-                let body = body.to_string();
-                match tokio::time::timeout(timeout, grok_cli(&bin, &workdir, &body)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(RunError::Timeout),
-                }
+            Runner::GrokCli {
+                bin,
+                workdir,
+                max_turns_approved,
+                trusted_senders,
+            } => {
+                let max_turns = grok_turns(
+                    turns.approved,
+                    turns.from,
+                    turns.max_turns,
+                    *max_turns_approved,
+                    trusted_senders,
+                );
+                grok_cli(bin, workdir, body, max_turns, timeout).await
             }
             Runner::Func(f) => {
                 match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await {
@@ -66,6 +108,30 @@ impl Runner {
                 }
             }
         }
+    }
+}
+
+/// `--max-turns` for one grok run.
+///
+/// The budget is 1 unless `approved` is true and `from` is in `trusted`.
+/// A request `maxTurns` of at least 1 can lower the budget. It cannot
+/// raise it. A missing `maxTurns` uses the whole budget.
+pub fn grok_turns(
+    approved: Option<bool>,
+    from: &str,
+    requested: Option<u32>,
+    max_turns_approved: u32,
+    trusted: &[String],
+) -> u32 {
+    let trusted_ok = trusted.iter().any(|sender| sender == from);
+    let budget = if approved == Some(true) && trusted_ok {
+        max_turns_approved.max(1)
+    } else {
+        1
+    };
+    match requested {
+        Some(n) if n >= 1 => n.min(budget),
+        _ => budget,
     }
 }
 
@@ -135,8 +201,14 @@ async fn qwen_proxy(base_url: &str, body: &str) -> Result<String, RunError> {
     }
 }
 
-async fn grok_cli(bin: &str, workdir: &str, body: &str) -> Result<String, RunError> {
-    let dir = std::path::Path::new(workdir);
+async fn grok_cli(
+    bin: &str,
+    workdir: &str,
+    body: &str,
+    max_turns: u32,
+    timeout: Duration,
+) -> Result<String, RunError> {
+    let dir = Path::new(workdir);
     if !dir.is_dir() {
         return Err(RunError::Failed("grok workdir is not a directory"));
     }
@@ -146,7 +218,7 @@ async fn grok_cli(bin: &str, workdir: &str, body: &str) -> Result<String, RunErr
         now_nonce()
     ));
     std::fs::write(&path, body).map_err(|_| RunError::Failed("could not write the grok prompt"))?;
-    let result = grok_cli_file(bin, dir, &path).await;
+    let result = grok_cli_file(bin, dir, &path, max_turns, timeout).await;
     let _ = std::fs::remove_file(&path);
     result
 }
@@ -159,9 +231,12 @@ fn now_nonce() -> u64 {
 
 async fn grok_cli_file(
     bin: &str,
-    workdir: &std::path::Path,
-    prompt: &std::path::Path,
+    workdir: &Path,
+    prompt: &Path,
+    max_turns: u32,
+    timeout: Duration,
 ) -> Result<String, RunError> {
+    let turns = max_turns.max(1).to_string();
     let mut child = tokio::process::Command::new(bin)
         .current_dir(workdir)
         .arg("--cwd")
@@ -173,7 +248,7 @@ async fn grok_cli_file(
         .arg("default")
         .arg("--no-memory")
         .arg("--max-turns")
-        .arg("1")
+        .arg(&turns)
         .arg("--prompt-file")
         .arg(prompt)
         .stdin(std::process::Stdio::null())
@@ -192,9 +267,7 @@ async fn grok_cli_file(
             let mut sink = [0u8; 4096];
             let mut total = 0usize;
             loop {
-                let n = tokio::io::AsyncReadExt::read(err, &mut sink)
-                    .await
-                    .unwrap_or(0);
+                let n = AsyncReadExt::read(err, &mut sink).await.unwrap_or(0);
                 if n == 0 || total > 65_536 {
                     break;
                 }
@@ -204,23 +277,46 @@ async fn grok_cli_file(
     });
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     loop {
-        let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut tmp)
-            .await
-            .map_err(|_| RunError::Failed("could not read grok output"))?;
-        if n == 0 {
-            break;
+        tokio::select! {
+            () = &mut deadline => {
+                drain.abort();
+                kill_child(&mut child).await;
+                return Err(RunError::Failed("timeout"));
+            }
+            read = stdout.read(&mut tmp) => {
+                let n = match read {
+                    Ok(n) => n,
+                    Err(_) => {
+                        drain.abort();
+                        kill_child(&mut child).await;
+                        return Err(RunError::Failed("could not read grok output"));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                if buf.len() + n > 1_048_576 {
+                    drain.abort();
+                    kill_child(&mut child).await;
+                    return Err(RunError::Failed("grok output is too large"));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
         }
-        if buf.len() + n > 1_048_576 {
-            drain.abort();
-            return Err(RunError::Failed("grok output is too large"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
     }
-    let status = child
-        .wait()
-        .await
-        .map_err(|_| RunError::Failed("could not wait for grok"))?;
+    let status = tokio::select! {
+        () = &mut deadline => {
+            drain.abort();
+            kill_child(&mut child).await;
+            return Err(RunError::Failed("timeout"));
+        }
+        status = child.wait() => {
+            status.map_err(|_| RunError::Failed("could not wait for grok"))?
+        }
+    };
     drain.abort();
     let text = String::from_utf8_lossy(&buf).trim().to_string();
     if status.success() && !text.is_empty() {
@@ -235,6 +331,12 @@ async fn grok_cli_file(
     } else {
         Err(RunError::Failed("grok exited with an error"))
     }
+}
+
+/// SIGKILL the child and wait so it is not left running or as a zombie.
+async fn kill_child(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
 
 fn loopback(base_url: &str) -> Result<(String, u16), RunError> {
@@ -290,7 +392,24 @@ mod tests {
         assert_eq!(body, "{}");
     }
 
-    fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    fn trusted() -> Vec<String> {
+        vec!["koder".into()]
+    }
+
+    #[test]
+    fn turn_budget_follows_approval_trust_and_the_request() {
+        let trusted = trusted();
+        assert_eq!(grok_turns(None, "koder", None, 30, &trusted), 1);
+        assert_eq!(grok_turns(Some(false), "koder", None, 30, &trusted), 1);
+        assert_eq!(grok_turns(Some(true), "koder", None, 30, &trusted), 30);
+        assert_eq!(grok_turns(Some(true), "grok-bot", None, 30, &trusted), 1);
+        assert_eq!(grok_turns(Some(true), "koder", Some(4), 30, &trusted), 4);
+        assert_eq!(grok_turns(Some(true), "koder", Some(90), 30, &trusted), 30);
+        assert_eq!(grok_turns(None, "koder", Some(4), 30, &trusted), 1);
+        assert_eq!(grok_turns(Some(true), "koder", Some(0), 30, &trusted), 30);
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -312,13 +431,24 @@ mod tests {
         );
         let work = dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
-        let result = grok_cli(
-            bin.to_str().unwrap(),
-            work.to_str().unwrap(),
-            "Who is Simon?",
-        )
-        .await
-        .unwrap();
+        let runner = Runner::GrokCli {
+            bin: bin.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 30,
+            trusted_senders: trusted(),
+        };
+        let result = runner
+            .run_job(
+                "Who is Simon?",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: None,
+                    from: "koder",
+                    max_turns: Some(12),
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(result, "Who is Simon?");
         let args = std::fs::read_to_string(&log).unwrap();
         assert!(args.contains("--permission-mode\ndefault\n"), "{args}");
@@ -336,14 +466,50 @@ mod tests {
             prev = line;
         }
         let prompt = prompt.expect("prompt file arg");
-        assert!(
-            !std::path::Path::new(&prompt).exists(),
-            "prompt file removed"
-        );
+        assert!(!Path::new(&prompt).exists(), "prompt file removed");
     }
 
     #[tokio::test]
-    async fn grok_partial_timeout_and_empty() {
+    async fn approved_trusted_sender_gets_the_config_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let bin = script(
+            dir.path(),
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\necho ok\n",
+                log.display()
+            ),
+        );
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        // The script exits 0 before echoing, so the runner sees an empty
+        // success. The argv file is what this test checks.
+        let runner = Runner::GrokCli {
+            bin: bin.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 30,
+            trusted_senders: trusted(),
+        };
+        let err = runner
+            .run_job(
+                "ping",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, RunError::Failed("grok returned no message"));
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.contains("--max-turns\n30\n"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn grok_partial_and_empty_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
@@ -352,9 +518,15 @@ mod tests {
             "partial",
             "#!/bin/sh\necho 'partial answer'\nexit 1\n",
         );
-        let err = grok_cli(partial.to_str().unwrap(), work.to_str().unwrap(), "ping")
-            .await
-            .unwrap_err();
+        let err = grok_cli(
+            partial.to_str().unwrap(),
+            work.to_str().unwrap(),
+            "ping",
+            1,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             err,
             RunError::Partial {
@@ -363,31 +535,71 @@ mod tests {
             }
         );
         let empty = script(dir.path(), "empty", "#!/bin/sh\nexit 0\n");
-        let err = grok_cli(empty.to_str().unwrap(), work.to_str().unwrap(), "ping")
-            .await
-            .unwrap_err();
+        let err = grok_cli(
+            empty.to_str().unwrap(),
+            work.to_str().unwrap(),
+            "ping",
+            1,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, RunError::Failed("grok returned no message"));
         let missing = grok_cli(
             "/no/such/vault-doorbell-grok",
             work.to_str().unwrap(),
             "ping",
+            1,
+            Duration::from_secs(10),
         )
         .await
         .unwrap_err();
         assert_eq!(missing, RunError::Failed("could not start grok"));
-        let sleeper = script(dir.path(), "sleep", "#!/bin/sh\nsleep 30\n");
+        let bad = grok_cli(
+            "/bin/true",
+            "/no/such/grok-workdir",
+            "ping",
+            1,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad, RunError::Failed("grok workdir is not a directory"));
+    }
+
+    #[tokio::test]
+    async fn grok_timeout_kills_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let pidfile = dir.path().join("pid");
+        let bin = script(
+            dir.path(),
+            "sleeper",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                pidfile.display()
+            ),
+        );
         let runner = Runner::GrokCli {
-            bin: sleeper.to_string_lossy().into_owned(),
+            bin: bin.to_string_lossy().into_owned(),
             workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 30,
+            trusted_senders: trusted(),
         };
         let err = runner
-            .run("ping", Duration::from_millis(300))
+            .run("ping", Duration::from_millis(500))
             .await
             .unwrap_err();
-        assert_eq!(err, RunError::Timeout);
-        let bad = grok_cli("/bin/true", "/no/such/grok-workdir", "ping")
-            .await
-            .unwrap_err();
-        assert_eq!(bad, RunError::Failed("grok workdir is not a directory"));
+        assert_eq!(err, RunError::Failed("timeout"));
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("child wrote its pid")
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} still running"
+        );
     }
 }
