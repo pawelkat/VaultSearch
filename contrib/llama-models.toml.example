@@ -9,6 +9,12 @@
 # ctx   becomes -c.
 # args  extra llama-server flags for this model. The unit owns -m, -c,
 #       --host, --port, --mcp-servers-config and the Hugging Face flags.
+# binary optional llama-server path for this model (absolute or ~/). When
+#       omitted, the switch writes VAULT_DOORBELL_LLAMA_BIN (default
+#       ~/llama.cpp-build/bin/llama-server) as LLAMA_BIN.
+# ld_library_path optional LD_LIBRARY_PATH (absolute, colon-separated).
+#       Caps advertise only id, label, file basename and ctx — never these
+#       paths.
 
 [[model]]
 id = "qwen3.5-9b-q5_k_m"
@@ -16,3 +22,15 @@ label = "Qwen3.5-9B Q5_K_M"
 path = "~/models/Qwen3.5-9B-Q5_K_M.gguf"
 ctx = 16384
 args = []
+
+# Example only (TowerX Ternary Bonsai, measured 2026-11-30). Leave commented
+# until the host allowlist should offer the switch and the unit drop-in
+# uses ${LLAMA_BIN}.
+# [[model]]
+# id = "bonsai-2.5-27b-q2_0"
+# label = "Ternary Bonsai 2.5 27B Q2_0"
+# path = "/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+# ctx = 32768
+# binary = "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+# ld_library_path = "/home/pawel/cuda-13.2.0/lib64"
+# args = ["-fa", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0", "-b", "256", "-ub", "64", "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--jinja"]

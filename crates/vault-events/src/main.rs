@@ -155,6 +155,11 @@ enum Cmd {
         /// leaves `servesModel` out of the caps document.
         #[arg(long)]
         caps_model_env: Option<PathBuf>,
+        /// Llama allowlist (`models.toml`). Default:
+        /// `~/.config/llama-server/models.toml`. A missing file leaves
+        /// `availableModel` out of the caps document.
+        #[arg(long)]
+        caps_allowlist: Option<PathBuf>,
     },
     /// Print one caps v2 document for vault search, after a live probe. Exits.
     Caps {
@@ -172,6 +177,9 @@ enum Cmd {
         llama_url: String,
         #[arg(long)]
         search_socket: Option<PathBuf>,
+        /// Llama allowlist. Default: `~/.config/llama-server/models.toml`.
+        #[arg(long)]
+        allowlist: Option<PathBuf>,
     },
     /// Write (or delete) one note as a named writer: reads the content from
     /// stdin, writes it atomically, and leaves a claim so the running agent
@@ -388,6 +396,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             caps_llama_url,
             caps_search_socket,
             caps_model_env,
+            caps_allowlist,
         } => {
             if !claims::valid_writer_name(&program) {
                 return Err(format!("--program {program:?}: use [A-Za-z0-9._-], max 32").into());
@@ -438,6 +447,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 caps_llama_url,
                 caps_search_socket: caps_search_socket.unwrap_or_else(caps::default_search_socket),
                 caps_model_env: caps_model_env.or_else(caps::default_model_env),
+                caps_allowlist: caps_allowlist.or_else(caps::default_allowlist),
             };
             agent::run(opts, None).await
         }
@@ -448,6 +458,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             comment,
             llama_url,
             search_socket,
+            allowlist,
         } => {
             let identity = caps::identity(&device, &endpoint, label.as_deref(), comment.as_deref())
                 .map_err(anyhow::Error::msg)?;
@@ -456,6 +467,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 search_socket: search_socket.unwrap_or_else(caps::default_search_socket),
                 timeout: Duration::from_secs(2),
                 model_env: caps::default_model_env(),
+                allowlist: allowlist.or_else(caps::default_allowlist),
             });
             println!(
                 "{}",

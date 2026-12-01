@@ -111,7 +111,7 @@ async fn rig(minute: u16) -> Rig {
     let list = parse_allowlist(&toml, tmp.path()).unwrap();
     let env = tmp.path().join("cfg/model.env");
     std::fs::create_dir_all(env.parent().unwrap()).unwrap();
-    std::fs::write(&env, render_model_env(&list[0])).unwrap();
+    std::fs::write(&env, render_model_env(&list[0], None)).unwrap();
     std::fs::write(state.join("running"), b"").unwrap();
     let script = tmp.path().join("systemctl");
     write_script(&script, &state);
@@ -130,6 +130,7 @@ async fn rig(minute: u16) -> Rig {
         trusted_senders: vec!["koder".into()],
         quiet_hours: Some(QuietHours::parse("23:00-07:00").unwrap()),
         clock: Arc::new(move || Some(minute)),
+        default_bin: tmp.path().join("llama-server"),
     };
     Rig {
         _tmp: tmp,

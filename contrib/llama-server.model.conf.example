@@ -6,4 +6,6 @@
 [Service]
 EnvironmentFile=%h/.config/llama-server/model.env
 ExecStart=
-ExecStart=%h/llama.cpp-build/bin/llama-server -m ${LLAMA_MODEL} -c ${LLAMA_CTX} $LLAMA_EXTRA_ARGS -ngl 99 --parallel 1 --reasoning off --host 127.0.0.1 --port 8080 --mcp-servers-config %h/projects/VaultSearch/contrib/mcp.json
+# LLAMA_BIN comes from model.env (the allowlist entry's binary, or the
+# host default ~/llama.cpp-build/bin/llama-server).
+ExecStart=${LLAMA_BIN} -m ${LLAMA_MODEL} -c ${LLAMA_CTX} $LLAMA_EXTRA_ARGS -ngl 99 --parallel 1 --reasoning off --host 127.0.0.1 --port 8080 --mcp-servers-config %h/projects/VaultSearch/contrib/mcp.json

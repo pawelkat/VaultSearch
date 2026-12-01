@@ -67,6 +67,13 @@ pub struct ModelEntry {
     pub path: PathBuf,
     pub ctx: u32,
     pub args: Vec<String>,
+    /// Optional llama-server binary for this model. When omitted, the
+    /// switch writes `VAULT_DOORBELL_LLAMA_BIN` (default
+    /// `~/llama.cpp-build/bin/llama-server`) as `LLAMA_BIN`.
+    pub binary: Option<PathBuf>,
+    /// Optional `LD_LIBRARY_PATH` for this model (for example a CUDA toolkit
+    /// lib dir). Written into the model env file when set. Never a secret.
+    pub ld_library_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +92,9 @@ struct RawEntry {
     ctx: u32,
     #[serde(default)]
     args: Vec<String>,
+    binary: Option<String>,
+    #[serde(default)]
+    ld_library_path: Option<String>,
 }
 
 /// Parse `models.toml`. `~/` in a path is expanded with `home`.
@@ -145,12 +155,39 @@ pub fn parse_allowlist(text: &str, home: &Path) -> Result<Vec<ModelEntry>, Strin
                 ));
             }
         }
+        let binary = match raw.binary {
+            Some(text) => {
+                let path = expand_home(&text, home);
+                if !host_path_ok(&path) {
+                    return Err(format!(
+                        "binary of {:?} must be an absolute path without spaces or quotes",
+                        raw.id
+                    ));
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        let ld_library_path = match raw.ld_library_path {
+            Some(text) => {
+                if !ld_library_path_ok(&text) {
+                    return Err(format!(
+                        "ld_library_path of {:?} must be absolute path(s) without spaces or quotes",
+                        raw.id
+                    ));
+                }
+                Some(text)
+            }
+            None => None,
+        };
         out.push(ModelEntry {
             id: raw.id,
             label,
             path,
             ctx: raw.ctx,
             args: raw.args,
+            binary,
+            ld_library_path,
         });
     }
     Ok(out)
@@ -182,16 +219,25 @@ fn label_ok(label: &str) -> bool {
         })
 }
 
-fn gguf_path_ok(path: &Path) -> bool {
+fn host_path_ok(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
     path.is_absolute()
-        && text.ends_with(".gguf")
         && !text.split('/').any(|part| part == "..")
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+}
+
+fn gguf_path_ok(path: &Path) -> bool {
+    host_path_ok(path) && path.to_str().is_some_and(|t| t.ends_with(".gguf"))
+}
+
+fn ld_library_path_ok(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 1024
+        && text.split(':').all(|part| host_path_ok(Path::new(part)))
 }
 
 fn arg_ok(arg: &str) -> bool {
@@ -292,6 +338,8 @@ pub struct LlamaSwitch {
     pub trusted_senders: Vec<String>,
     pub quiet_hours: Option<QuietHours>,
     pub clock: Clock,
+    /// Default `LLAMA_BIN` when an allowlist entry has no `binary`.
+    pub default_bin: PathBuf,
 }
 
 impl std::fmt::Debug for LlamaSwitch {
@@ -346,7 +394,7 @@ pub fn parse_op(body: &str) -> Result<LlamaOp, &'static str> {
 }
 
 /// The env file the unit reads with `EnvironmentFile=`.
-pub fn render_model_env(entry: &ModelEntry) -> String {
+pub fn render_model_env(entry: &ModelEntry, default_bin: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str("# Written by vault-events (doorbell LlamaSwitch). One model per unit.\n");
     out.push_str(
@@ -357,6 +405,13 @@ pub fn render_model_env(entry: &ModelEntry) -> String {
     out.push_str(&format!("LLAMA_MODEL={}\n", entry.path.display()));
     out.push_str(&format!("LLAMA_CTX={}\n", entry.ctx));
     out.push_str(&format!("LLAMA_EXTRA_ARGS=\"{}\"\n", entry.args.join(" ")));
+    let bin = entry.binary.as_deref().or(default_bin);
+    if let Some(bin) = bin {
+        out.push_str(&format!("LLAMA_BIN={}\n", bin.display()));
+    }
+    if let Some(path) = &entry.ld_library_path {
+        out.push_str(&format!("LD_LIBRARY_PATH={}\n", path));
+    }
     out
 }
 
@@ -594,7 +649,10 @@ impl LlamaSwitch {
         }
         report.stop_ms = Some(t.elapsed().as_millis());
 
-        let failure = match write_atomic(&self.model_env, render_model_env(entry).as_bytes()) {
+        let failure = match write_atomic(
+            &self.model_env,
+            render_model_env(entry, Some(self.default_bin.as_path())).as_bytes(),
+        ) {
             Err(()) => Some("could not write the model env file"),
             Ok(()) => {
                 let t = Instant::now();
@@ -1023,7 +1081,7 @@ args = ["--flash-attn", "on"]
     #[test]
     fn env_file_round_trips_through_the_env_parser() {
         let list = parse_allowlist(TOML, Path::new("/home/pawel")).unwrap();
-        let text = render_model_env(&list[0]);
+        let text = render_model_env(&list[0], None);
         let map = parse_env_file(&text);
         assert_eq!(map["LLAMA_MODEL_ID"], "qwen3.5-9b-q5_k_m");
         assert_eq!(map["LLAMA_MODEL_LABEL"], "Qwen3.5-9B Q5_K_M");
@@ -1033,5 +1091,66 @@ args = ["--flash-attn", "on"]
         );
         assert_eq!(map["LLAMA_CTX"], "16384");
         assert_eq!(map["LLAMA_EXTRA_ARGS"], "--flash-attn on");
+        assert!(!map.contains_key("LLAMA_BIN"));
+        assert!(!map.contains_key("LD_LIBRARY_PATH"));
+    }
+
+    #[test]
+    fn render_writes_default_bin_and_entry_binary_wins() {
+        let list = parse_allowlist(TOML, Path::new("/home/pawel")).unwrap();
+        let default = Path::new("/home/pawel/llama.cpp-build/bin/llama-server");
+        let map = parse_env_file(&render_model_env(&list[0], Some(default)));
+        assert_eq!(
+            map["LLAMA_BIN"],
+            "/home/pawel/llama.cpp-build/bin/llama-server"
+        );
+        let mut entry = list[0].clone();
+        entry.binary = Some(PathBuf::from(
+            "/home/pawel/llama.cpp-upstream-build/bin/llama-server",
+        ));
+        entry.ld_library_path = Some("/home/pawel/cuda-13.2.0/lib64".into());
+        let map = parse_env_file(&render_model_env(&entry, Some(default)));
+        assert_eq!(
+            map["LLAMA_BIN"],
+            "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+        );
+        assert_eq!(map["LD_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
+    }
+
+    #[test]
+    fn allowlist_parses_optional_binary_and_ld_library_path() {
+        let text = r#"
+[[model]]
+id = "bonsai-2.5-27b-q2_0"
+label = "Ternary Bonsai 2.5 27B Q2_0"
+path = "~/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+ctx = 32768
+binary = "~/llama.cpp-upstream-build/bin/llama-server"
+ld_library_path = "/home/pawel/cuda-13.2.0/lib64"
+args = []
+"#;
+        let list = parse_allowlist(text, Path::new("/home/pawel")).unwrap();
+        assert_eq!(
+            list[0].binary.as_deref(),
+            Some(Path::new(
+                "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+            ))
+        );
+        assert_eq!(
+            list[0].ld_library_path.as_deref(),
+            Some("/home/pawel/cuda-13.2.0/lib64")
+        );
+        let home = Path::new("/home/pawel");
+        for extra in [
+            r#"binary = "relative/llama-server""#,
+            r#"binary = "/bad bin/llama-server""#,
+            r#"binary = "/tmp/../etc/llama-server""#,
+            r#"ld_library_path = "rel/lib""#,
+            r#"ld_library_path = "/opt/cuda lib""#,
+        ] {
+            let text =
+                format!("[[model]]\nid = \"ok\"\npath = \"/m/a.gguf\"\nctx = 4096\n{extra}\n");
+            assert!(parse_allowlist(&text, home).is_err(), "{extra}");
+        }
     }
 }

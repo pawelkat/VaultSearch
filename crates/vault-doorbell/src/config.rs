@@ -137,6 +137,7 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS",
     "VAULT_DOORBELL_LLAMA_QUIET_HOURS",
     "VAULT_DOORBELL_LLAMA_SYSTEMCTL",
+    "VAULT_DOORBELL_LLAMA_BIN",
 ];
 
 pub fn load() -> Result<Option<Host>, BoxError> {
@@ -273,6 +274,13 @@ pub fn llama_worker(
     if !allowlist_path.is_absolute() || !model_env.is_absolute() {
         return Err("VAULT_DOORBELL_LLAMA_MODELS and _MODEL_ENV must be absolute".into());
     }
+    let default_bin = path_key(
+        "VAULT_DOORBELL_LLAMA_BIN",
+        "~/llama.cpp-build/bin/llama-server",
+    );
+    if !default_bin.is_absolute() {
+        return Err("VAULT_DOORBELL_LLAMA_BIN must be an absolute path".into());
+    }
     // Refuse to start with a broken allowlist instead of failing per request.
     crate::llama::load_allowlist(&allowlist_path, home)?;
     let unit = file
@@ -356,6 +364,7 @@ pub fn llama_worker(
             trusted_senders,
             quiet_hours,
             clock: std::sync::Arc::new(crate::llama::local_minute_of_day),
+            default_bin,
         },
     }))
 }

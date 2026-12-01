@@ -10,6 +10,12 @@
 //! `servesModel` (`id/<device>-<model id>`) and the comment names the live
 //! model. Both appear only when `/props` `model_path` matches that file.
 //!
+//! When the allowlist `~/.config/llama-server/models.toml` can be read, the
+//! provider also gets `availableModel` (those IRIs) and `@graph` holds a
+//! typed `ChatModel` node for each entry (`label`, `fileName` basename only,
+//! `configuredContext`, `hostedOn`). Paths, args and binaries stay off the
+//! document. A missing or unreadable allowlist omits `availableModel`.
+//!
 //! `nCtx` is `default_generation_settings.n_ctx` from llama-server `GET /props`
 //! (TowerX, 2026-11-27: 16384). There is no recorded `maxTokensSuggest` formula,
 //! so that key is omitted.
@@ -47,6 +53,7 @@ pub struct VaultCapsLive {
     pub ready: bool,
     pub n_ctx: Option<u64>,
     pub model: Option<LiveModel>,
+    pub available: Vec<AvailableModel>,
 }
 
 /// The allowlisted model llama-server is serving now.
@@ -54,6 +61,15 @@ pub struct VaultCapsLive {
 pub struct LiveModel {
     pub id: String,
     pub label: String,
+}
+
+/// One allowlisted chat model, advertised without host paths or flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableModel {
+    pub id: String,
+    pub label: String,
+    pub file_name: String,
+    pub ctx: u64,
 }
 
 /// Where to read readiness. Llama URL must be loopback HTTP.
@@ -64,11 +80,20 @@ pub struct CapsProbe {
     pub timeout: Duration,
     /// `LlamaSwitch` model env file. A missing file leaves the model out.
     pub model_env: Option<PathBuf>,
+    /// `LlamaSwitch` allowlist. A missing or unreadable file leaves
+    /// `availableModel` out of the document.
+    pub allowlist: Option<PathBuf>,
 }
 
 /// `~/.config/llama-server/model.env`.
 pub fn default_model_env() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/llama-server/model.env"))
+}
+
+/// `~/.config/llama-server/models.toml`.
+pub fn default_allowlist() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config/llama-server/models.toml"))
 }
 
 /// `vault/caps/<device>`
@@ -163,6 +188,16 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
             json!(format!("{ID_BASE}{}-{}", identity.device, model.id)),
         );
     }
+    if !live.available.is_empty() {
+        provider.insert(
+            "availableModel".into(),
+            json!(live
+                .available
+                .iter()
+                .map(|m| format!("{ID_BASE}{}-{}", identity.device, m.id))
+                .collect::<Vec<_>>()),
+        );
+    }
     provider.insert("endpointUrl".into(), json!(identity.endpoint_url));
     provider.insert("transport".into(), json!("ChatProxy"));
     provider.insert("scope".into(), json!("Tailnet"));
@@ -172,10 +207,29 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
     if let Some(n_ctx) = live.n_ctx.filter(|n| *n >= 1) {
         provider.insert("nCtx".into(), json!(n_ctx));
     }
+    let mut graph = vec![Value::Object(provider)];
+    for model in &live.available {
+        graph.push(chat_model_node(&identity.device, model));
+    }
     json!({
         "@context": CONTEXT_URL,
         "schemaVersion": SCHEMA_VERSION,
-        "@graph": [Value::Object(provider)],
+        "@graph": graph,
+    })
+}
+
+fn chat_model_node(device: &str, model: &AvailableModel) -> Value {
+    json!({
+        "@id": format!("{ID_BASE}{device}-{}", model.id),
+        "@type": "ChatModel",
+        "label": model.label,
+        "fileName": model.file_name,
+        "configuredContext": model.ctx,
+        "hostedOn": {
+            "@id": format!("{ID_BASE}{device}"),
+            "@type": "Device",
+            "deviceId": device,
+        },
     })
 }
 
@@ -193,11 +247,41 @@ pub fn probe_vault_caps(probe: &CapsProbe) -> VaultCapsLive {
         (Some(path), Some(reply)) if reply.status == 200 => live_model(path, &reply.body),
         _ => None,
     };
+    let available = probe
+        .allowlist
+        .as_ref()
+        .map(|path| load_available(path))
+        .unwrap_or_default();
     VaultCapsLive {
         ready: llama_ok && search_ok,
         n_ctx,
         model,
+        available,
     }
+}
+
+fn load_available(path: &std::path::Path) -> Vec<AvailableModel> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let Ok(entries) = vault_doorbell::load_allowlist(path, &home) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|e| AvailableModel {
+            id: e.id,
+            label: e.label,
+            file_name: e
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            ctx: u64::from(e.ctx),
+        })
+        .filter(|m| !m.file_name.is_empty() && vault_doorbell::model_id_ok(&m.id))
+        .collect()
 }
 
 /// The model env selection, but only when `/props` `model_path` names the
@@ -423,6 +507,7 @@ mod tests {
                 ready: true,
                 n_ctx: Some(16384),
                 model: None,
+                available: vec![],
             },
         );
         assert_eq!(doc["schemaVersion"], 2);
@@ -449,6 +534,8 @@ mod tests {
         assert!(!text.contains("null"));
         assert!(!text.contains("\"tools\""));
         assert!(provider.get("servesModel").is_none());
+        assert!(provider.get("availableModel").is_none());
+        assert_eq!(doc["@graph"].as_array().unwrap().len(), 1);
         assert_eq!(caps_key("towerx"), "vault/caps/towerx");
     }
 
@@ -460,6 +547,7 @@ mod tests {
                 ready: false,
                 n_ctx: None,
                 model: None,
+                available: vec![],
             },
         );
         let provider = &doc["@graph"][0];
@@ -478,6 +566,7 @@ mod tests {
                     id: "gemma-4-12b-it-q4_k_m".into(),
                     label: "Gemma 4 12B-it Q4_K_M".into(),
                 }),
+                available: vec![],
             },
         );
         let provider = &doc["@graph"][0];
@@ -509,6 +598,93 @@ mod tests {
         assert!(live_model(&env, other).is_none());
         assert!(live_model(&env, b"{}").is_none());
         assert!(live_model(&dir.path().join("missing.env"), same).is_none());
+    }
+
+    #[test]
+    fn allowlist_adds_available_models_and_chat_model_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("models.toml");
+        std::fs::write(
+            &toml,
+            "[[model]]\n\
+id = \"qwen3.5-9b-q5_k_m\"\n\
+label = \"Qwen3.5-9B Q5_K_M\"\n\
+path = \"/home/pawel/models/Qwen3.5-9B-Q5_K_M.gguf\"\n\
+ctx = 16384\n\
+[[model]]\n\
+id = \"bonsai-2.5-27b-q2_0\"\n\
+label = \"Ternary Bonsai 2.5 27B Q2_0\"\n\
+path = \"/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf\"\n\
+ctx = 32768\n\
+binary = \"/home/pawel/llama.cpp-upstream-build/bin/llama-server\"\n\
+ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
+        )
+        .unwrap();
+        let available = load_available(&toml);
+        assert_eq!(available.len(), 2);
+        assert_eq!(available[0].file_name, "Qwen3.5-9B-Q5_K_M.gguf");
+        assert_eq!(available[1].id, "bonsai-2.5-27b-q2_0");
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(16384),
+                model: Some(LiveModel {
+                    id: "qwen3.5-9b-q5_k_m".into(),
+                    label: "Qwen3.5-9B Q5_K_M".into(),
+                }),
+                available,
+            },
+        );
+        let graph = doc["@graph"].as_array().unwrap();
+        assert_eq!(graph.len(), 3);
+        let provider = &graph[0];
+        assert_eq!(
+            provider["servesModel"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx-qwen3.5-9b-q5_k_m"
+        );
+        assert_eq!(
+            provider["availableModel"],
+            json!([
+                "https://pawelkat.github.io/vault-ontology/id/towerx-qwen3.5-9b-q5_k_m",
+                "https://pawelkat.github.io/vault-ontology/id/towerx-bonsai-2.5-27b-q2_0"
+            ])
+        );
+        let bonsai = &graph[2];
+        assert_eq!(
+            bonsai["@id"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx-bonsai-2.5-27b-q2_0"
+        );
+        assert_eq!(bonsai["@type"], "ChatModel");
+        assert_eq!(bonsai["label"], "Ternary Bonsai 2.5 27B Q2_0");
+        assert_eq!(bonsai["fileName"], "Ternary-Bonsai-2.5-27B-Q2_0.gguf");
+        assert_eq!(bonsai["configuredContext"], 32768);
+        assert_eq!(bonsai["hostedOn"]["deviceId"], "towerx");
+        let text = doc.to_string();
+        assert!(!text.contains("/home/pawel"));
+        assert!(!text.contains("llama.cpp-upstream"));
+        assert!(!text.contains("LD_LIBRARY_PATH"));
+        assert!(!text.contains("cuda-13"));
+        assert!(!text.contains("null"));
+    }
+
+    #[test]
+    fn missing_allowlist_omits_available_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("models.toml");
+        assert!(load_available(&missing).is_empty());
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(16384),
+                model: None,
+                available: load_available(&missing),
+            },
+        );
+        let provider = &doc["@graph"][0];
+        assert!(provider.get("availableModel").is_none());
+        assert_eq!(doc["@graph"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -557,6 +733,7 @@ mod tests {
             search_socket: PathBuf::from("/tmp/vault-search-caps-key-test.sock"),
             timeout: Duration::from_millis(50),
             model_env: None,
+            allowlist: None,
         };
         let devices = ["nitro5", "towerx"];
         let mut _guards = Vec::new();
