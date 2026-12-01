@@ -67,6 +67,8 @@ pub enum Runner {
         /// What an approved trusted run may do.
         permission: GrokPermission,
     },
+    /// List or switch the one llama-server model. See [`crate::llama`].
+    LlamaSwitch(Arc<crate::llama::LlamaSwitch>),
     Func(Arc<dyn Fn(String, Duration) -> BoxFut + Send + Sync>),
 }
 
@@ -96,6 +98,9 @@ impl GrokPermission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     Timeout,
+    /// The runner refused the request before changing anything. The
+    /// callback status is `Rejected`. Safe to put in a callback reason.
+    Rejected(&'static str),
     /// Safe to put in a callback reason. Never includes the request body.
     Failed(&'static str),
     /// The run failed and still produced answer text.
@@ -167,6 +172,12 @@ impl Runner {
                 )
                 .await
             }
+            // The switch bounds its own waits (health timeout, systemctl
+            // timeouts). Cutting it off midway could leave the unit stopped.
+            Runner::LlamaSwitch(switch) => Ended {
+                result: switch.run(body, turns.approved, turns.from).await,
+                grok_session: None,
+            },
             Runner::Func(f) => {
                 let result = match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await
                 {

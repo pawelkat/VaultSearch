@@ -8,6 +8,8 @@
 //!   URLs live in `~/.config/vault-doorbell/webhooks.env`, never in the vault.
 //! - `VAULT_DOORBELL_GROK_ENABLE=1` also starts the Grok worker on the same
 //!   session.
+//! - `VAULT_DOORBELL_LLAMA_ENABLE=1` also starts the `LlamaSwitch` worker
+//!   (list or switch the one llama-server model from a host allowlist).
 
 mod bridge;
 mod config;
@@ -15,6 +17,7 @@ mod context;
 mod deliver;
 mod duration;
 mod keys;
+mod llama;
 mod model;
 mod plan;
 mod policy;
@@ -26,7 +29,14 @@ mod webhooks;
 mod worker;
 
 pub use bridge::Handle as BridgeHandle;
-pub use config::{config_path, load, load_bridge, webhooks_path, BridgeSettings, Host, Settings};
+pub use config::{
+    config_path, load, load_bridge, load_llama, webhooks_path, BridgeSettings, Host, LlamaWorker,
+    Settings,
+};
+pub use llama::{
+    load_allowlist, model_id_ok, parse_allowlist, parse_op, read_selected, render_model_env,
+    LlamaOp, LlamaSwitch, ModelEntry, QuietHours, Selected,
+};
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
 pub use result::{NoteWriter, SharedWriter};
 pub use runner::{RunError, Runner};
@@ -61,6 +71,16 @@ pub async fn start(
         base_url: host.qwen.proxy_url.clone(),
     };
     handles.push(spawn(session.clone(), host.qwen, qwen_runner, Arc::clone(&writer)).await?);
+    if let Some(reason) = &host.llama_skip {
+        tracing::warn!("llama doorbell worker not started: {reason}");
+    }
+    if let Some(llama) = host.llama {
+        let runner = Runner::LlamaSwitch(Arc::new(llama.switch));
+        match spawn(session.clone(), llama.settings, runner, Arc::clone(&writer)).await {
+            Ok(handle) => handles.push(handle),
+            Err(err) => tracing::warn!("llama doorbell worker not started: {err}"),
+        }
+    }
     if let Some(grok) = host.grok {
         let runner = Runner::GrokCli {
             bin: grok.bin,

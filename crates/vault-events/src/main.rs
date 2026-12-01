@@ -46,6 +46,8 @@ fn default_device() -> String {
 }
 
 #[derive(Subcommand)]
+// Parsed once at startup; boxing the Agent flags would only add noise.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Zenoh router + latest-state storage (+ optional one-way Drive backup).
     Hub {
@@ -148,6 +150,11 @@ enum Cmd {
         /// vault-searchd socket. Default: `$XDG_RUNTIME_DIR/vault-search.sock`.
         #[arg(long)]
         caps_search_socket: Option<PathBuf>,
+        /// Llama model env file written by the doorbell `LlamaSwitch` worker.
+        /// Default: `~/.config/llama-server/model.env`. A missing file
+        /// leaves `servesModel` out of the caps document.
+        #[arg(long)]
+        caps_model_env: Option<PathBuf>,
     },
     /// Print one caps v2 document for vault search, after a live probe. Exits.
     Caps {
@@ -237,6 +244,11 @@ enum Cmd {
         #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
         connect: Vec<String>,
     },
+    /// List or switch this host's llama-server model, with the same
+    /// allowlist, quiet hours, lock, and rollback as the `LlamaSwitch`
+    /// doorbell worker. Runs locally; no Zenoh, no callback, no result note.
+    #[command(subcommand)]
+    Llama(LlamaCmd),
     /// Wait until `vault/callback/<bot>` carries a callback for `id`.
     DoorbellWait {
         bot: String,
@@ -246,6 +258,14 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum LlamaCmd {
+    /// The allowlist, the selected model, and what llama-server reports.
+    List,
+    /// Stop llama-server, select allowlist id ID, start it, wait for health.
+    Switch { id: String },
 }
 
 #[derive(Subcommand)]
@@ -367,6 +387,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             caps_comment,
             caps_llama_url,
             caps_search_socket,
+            caps_model_env,
         } => {
             if !claims::valid_writer_name(&program) {
                 return Err(format!("--program {program:?}: use [A-Za-z0-9._-], max 32").into());
@@ -416,6 +437,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 },
                 caps_llama_url,
                 caps_search_socket: caps_search_socket.unwrap_or_else(caps::default_search_socket),
+                caps_model_env: caps_model_env.or_else(caps::default_model_env),
             };
             agent::run(opts, None).await
         }
@@ -433,6 +455,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 llama_url,
                 search_socket: search_socket.unwrap_or_else(caps::default_search_socket),
                 timeout: Duration::from_secs(2),
+                model_env: caps::default_model_env(),
             });
             println!(
                 "{}",
@@ -746,6 +769,26 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             s.close().await?;
             println!("put {key}");
             Ok(())
+        }
+        Cmd::Llama(op) => {
+            let switch = vault_doorbell::load_llama()?;
+            let body = match op {
+                LlamaCmd::List => "list".to_string(),
+                LlamaCmd::Switch { id } => format!("switch {id}"),
+            };
+            match switch.run_on_host(&body).await {
+                Ok(text) => {
+                    println!("{text}");
+                    Ok(())
+                }
+                Err(vault_doorbell::RunError::Partial { reason, text }) => {
+                    println!("{text}");
+                    Err(reason.into())
+                }
+                Err(vault_doorbell::RunError::Rejected(reason))
+                | Err(vault_doorbell::RunError::Failed(reason)) => Err(reason.into()),
+                Err(vault_doorbell::RunError::Timeout) => Err("timeout".into()),
+            }
         }
         Cmd::DoorbellWait {
             bot,

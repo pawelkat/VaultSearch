@@ -238,6 +238,9 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                 Err(RunError::Timeout) => {
                     bare("Timeout", Some("the job exceeded its timeout")).session(grok_session)
                 }
+                Err(RunError::Rejected(reason)) => {
+                    bare("Rejected", Some(reason)).session(grok_session)
+                }
                 Err(RunError::Partial { reason, text }) if !text.is_empty() => {
                     let outcome = store(live, req, "Error", &text, None, grok_session);
                     if outcome.result_ref.is_some() {

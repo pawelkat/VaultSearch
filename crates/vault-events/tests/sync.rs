@@ -94,6 +94,7 @@ fn start_agent_opts(
         caps: None,
         caps_llama_url: "http://127.0.0.1:8080".into(),
         caps_search_socket: std::env::temp_dir().join("vault-search-test.sock"),
+        caps_model_env: None,
     };
     let task = tokio::spawn(async move {
         agent::run(opts, Some(rx)).await.expect("agent");
