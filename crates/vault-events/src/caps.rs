@@ -18,7 +18,9 @@
 //! omits `availableModel`.
 //!
 //! The same `comment` may also append a path-free `Command: llama-server …`
-//! sentence taken from the process listening on the llama URL. That line
+//! sentence taken from the process listening on the llama URL. The same line
+//! is advertised structured as `launchCommand` (ontology #10), and each
+//! `ChatModel` node carries its allowlist `modelId`. That line
 //! keeps public flags and drops the binary path, the model path, `--host`,
 //! `--port`, `--mcp-servers-config`, secrets, and any other value that looks
 //! like a path. `LD_LIBRARY_PATH` is not advertised. If that process cannot
@@ -209,6 +211,13 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
     if let Some(n_ctx) = live.n_ctx.filter(|n| *n >= 1) {
         provider.insert("nCtx".into(), json!(n_ctx));
     }
+    if let Some(launch) = live
+        .launch
+        .as_deref()
+        .filter(|text| launch_command_ok(text))
+    {
+        provider.insert("launchCommand".into(), json!(launch));
+    }
     let mut graph = vec![Value::Object(provider)];
     for model in &live.available {
         graph.push(chat_model_node(&identity.device, model));
@@ -225,6 +234,7 @@ fn chat_model_node(device: &str, model: &AvailableModel) -> Value {
         "@id": format!("{ID_BASE}{device}-{}", model.id),
         "@type": "ChatModel",
         "label": model.label,
+        "modelId": model.id,
         "fileName": model.file_name,
         "configuredContext": model.ctx,
         "hostedOn": {
@@ -281,6 +291,11 @@ fn provider_comment(identity: &VaultCapsIdentity, live: &VaultCapsLive) -> Strin
         text.push_str(&format!(" Command: {launch}."));
     }
     text
+}
+
+/// Ontology `launchCommand`: one line, no `/`, so no path can reach the wire.
+fn launch_command_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 1024 && !text.contains('/') && !text.contains('\n')
 }
 
 /// `llama-server` argv for the loopback listener on `port`, with local paths
@@ -811,6 +826,23 @@ mod tests {
             "Command: llama-server -ngl 99 -c 32768 --parallel 1 --cache-type-k q4_0 --min-p 0."
         ));
         assert!(!comment.contains('/'));
+        assert_eq!(
+            doc["@graph"][0]["launchCommand"],
+            "llama-server -ngl 99 -c 32768 --parallel 1 --cache-type-k q4_0 --min-p 0"
+        );
+    }
+
+    #[test]
+    fn launch_command_is_omitted_when_unknown_or_not_path_free() {
+        let mut live = VaultCapsLive {
+            ready: true,
+            ..VaultCapsLive::default()
+        };
+        let doc = vault_caps_document(&sample(), &live);
+        assert!(doc["@graph"][0].get("launchCommand").is_none());
+        live.launch = Some("llama-server -m /home/pawel/models/x.gguf".into());
+        let doc = vault_caps_document(&sample(), &live);
+        assert!(doc["@graph"][0].get("launchCommand").is_none());
     }
 
     #[test]
@@ -955,6 +987,8 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
         );
         assert_eq!(bonsai["@type"], "ChatModel");
         assert_eq!(bonsai["label"], "Ternary Bonsai 2.5 27B Q2_0");
+        assert_eq!(bonsai["modelId"], "bonsai-2.5-27b-q2_0");
+        assert_eq!(graph[1]["modelId"], "qwen3.5-9b-q5_k_m");
         assert_eq!(bonsai["fileName"], "Ternary-Bonsai-2.5-27B-Q2_0.gguf");
         assert_eq!(bonsai["configuredContext"], 32768);
         assert_eq!(bonsai["hostedOn"]["deviceId"], "towerx");
