@@ -67,6 +67,10 @@ pub struct ModelEntry {
     pub path: PathBuf,
     pub ctx: u32,
     pub args: Vec<String>,
+    /// llama-server binary for this model. Omitted means the unit default.
+    pub bin: Option<PathBuf>,
+    /// Directory prepended to `LD_LIBRARY_PATH` for this model.
+    pub library_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +89,12 @@ struct RawEntry {
     ctx: u32,
     #[serde(default)]
     args: Vec<String>,
+    /// Absolute path of the llama-server binary. Omitted uses the unit default.
+    #[serde(default)]
+    bin: Option<String>,
+    /// Directory of shared libraries this binary needs, such as the CUDA runtime.
+    #[serde(default)]
+    library_path: Option<String>,
 }
 
 /// Parse `models.toml`. `~/` in a path is expanded with `home`.
@@ -145,12 +155,16 @@ pub fn parse_allowlist(text: &str, home: &Path) -> Result<Vec<ModelEntry>, Strin
                 ));
             }
         }
+        let bin = optional_abs_path(raw.bin, &raw.id, "bin")?;
+        let library_path = optional_abs_path(raw.library_path, &raw.id, "library_path")?;
         out.push(ModelEntry {
             id: raw.id,
             label,
             path,
             ctx: raw.ctx,
             args: raw.args,
+            bin,
+            library_path,
         });
     }
     Ok(out)
@@ -200,6 +214,48 @@ fn arg_ok(arg: &str) -> bool {
         && arg.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '=' | '/' | ',' | '+')
         })
+}
+
+fn optional_abs_path(
+    raw: Option<String>,
+    id: &str,
+    field: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        return Err(format!("{field} of {id:?} is empty"));
+    }
+    let path = PathBuf::from(text);
+    if !abs_path_ok(&path) {
+        return Err(format!(
+            "{field} of {id:?} must be an absolute path without spaces or quotes"
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Absolute path: no `..`, no spaces, no quotes. The leading `/` is the root.
+fn abs_path_ok(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if !path.is_absolute() || text.contains("//") {
+        return false;
+    }
+    let mut parts = text.split('/');
+    if parts.next() != Some("") {
+        return false;
+    }
+    parts.all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    })
 }
 
 fn expand_home(text: &str, home: &Path) -> PathBuf {
@@ -357,6 +413,12 @@ pub fn render_model_env(entry: &ModelEntry) -> String {
     out.push_str(&format!("LLAMA_MODEL={}\n", entry.path.display()));
     out.push_str(&format!("LLAMA_CTX={}\n", entry.ctx));
     out.push_str(&format!("LLAMA_EXTRA_ARGS=\"{}\"\n", entry.args.join(" ")));
+    if let Some(bin) = &entry.bin {
+        out.push_str(&format!("LLAMA_BIN={}\n", bin.display()));
+    }
+    if let Some(lib) = &entry.library_path {
+        out.push_str(&format!("LLAMA_LIBRARY_PATH={}\n", lib.display()));
+    }
     out
 }
 
@@ -1033,5 +1095,49 @@ args = ["--flash-attn", "on"]
         );
         assert_eq!(map["LLAMA_CTX"], "16384");
         assert_eq!(map["LLAMA_EXTRA_ARGS"], "--flash-attn on");
+        assert!(map.get("LLAMA_BIN").is_none());
+        assert!(map.get("LLAMA_LIBRARY_PATH").is_none());
+    }
+
+    #[test]
+    fn allowlist_accepts_a_per_model_binary() {
+        let text = r#"
+[[model]]
+id = "bonsai-2.5-27b-q2_0"
+label = "Ternary Bonsai 2.5 27B Q2_0"
+path = "/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+ctx = 32768
+bin = "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+library_path = "/home/pawel/cuda-13.2.0/lib64"
+args = ["--cache-type-k", "q4_0", "--min-p", "0", "-fa", "on"]
+"#;
+        let list = parse_allowlist(text, Path::new("/home/pawel")).unwrap();
+        assert_eq!(
+            list[0].bin.as_deref(),
+            Some(Path::new(
+                "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+            ))
+        );
+        assert_eq!(
+            list[0].library_path.as_deref(),
+            Some(Path::new("/home/pawel/cuda-13.2.0/lib64"))
+        );
+        let map = parse_env_file(&render_model_env(&list[0]));
+        assert_eq!(map["LLAMA_CTX"], "32768");
+        assert_eq!(
+            map["LLAMA_BIN"],
+            "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+        );
+        assert_eq!(map["LLAMA_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
+        assert_eq!(
+            map["LLAMA_EXTRA_ARGS"],
+            "--cache-type-k q4_0 --min-p 0 -fa on"
+        );
+        for field in ["bin = \"relative/llama-server\"", "library_path = \"/tmp/a b\""] {
+            let bad = format!(
+                "[[model]]\nid = \"ok\"\npath = \"/m/a.gguf\"\nctx = 4096\n{field}\n"
+            );
+            assert!(parse_allowlist(&bad, Path::new("/home/pawel")).is_err(), "{field}");
+        }
     }
 }

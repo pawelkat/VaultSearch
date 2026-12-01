@@ -1,9 +1,10 @@
 # ~/.config/systemd/user/llama-server.service.d/model.conf
 # Lets the doorbell LlamaSwitch worker pick the model through model.env.
 # Keep every flag that is not per-model exactly as the unit had it. The
-# empty ExecStart= clears the original line before the new one. Copy the
-# host's current non-model flags (TowerX shown).
+# empty ExecStart= clears the original line before the new one.
+# Install contrib/llama-server-model to ~/.local/bin. It reads LLAMA_BIN and
+# LLAMA_LIBRARY_PATH from model.env and falls back to ~/llama.cpp-build.
 [Service]
 EnvironmentFile=%h/.config/llama-server/model.env
 ExecStart=
-ExecStart=%h/llama.cpp-build/bin/llama-server -m ${LLAMA_MODEL} -c ${LLAMA_CTX} $LLAMA_EXTRA_ARGS -ngl 99 --parallel 1 --reasoning off --host 127.0.0.1 --port 8080 --mcp-servers-config %h/projects/VaultSearch/contrib/mcp.json
+ExecStart=%h/.local/bin/llama-server-model

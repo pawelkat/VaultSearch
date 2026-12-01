@@ -369,7 +369,11 @@ Zenoh session.
   `list` or `switch <id>` (or `{"op":"list"}` / `{"op":"switch","model":"<id>"}`).
   `<id>` must be in the host allowlist `~/.config/llama-server/models.toml`
   (template `contrib/llama-models.toml.example`); paths, context, and extra
-  flags come only from that file, never from the request. `list` is open to
+  flags come only from that file, never from the request. An entry may set
+  `bin` (the llama-server executable) and `library_path` (a directory added
+  to `LD_LIBRARY_PATH`). Both are omitted from caps. The unit launcher
+  `contrib/llama-server-model` uses them and otherwise keeps the host's
+  default binary. `list` is open to
   any sender. `switch` is `Rejected` unless the request has `approved: true`,
   `from` is in `VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS` (default `koder`), and
   the host's local time is outside `VAULT_DOORBELL_LLAMA_QUIET_HOURS`. A switch
@@ -385,7 +389,12 @@ Zenoh session.
   With that env file present, `vault/caps/<device>` adds `servesModel`
   (`id/<device>-<id>`) and names the live model in `comment`, but only when
   `/props` `model_path` matches the selected file (`--caps-model-env` to
-  override the path). On the host, `vault-events llama list` and
+  override the path). The same `comment` appends `Command: llama-server …`
+  from the process listening on the llama URL. That sentence keeps the
+  public flags and drops the binary path, the model path, `--host`,
+  `--port`, `--mcp-servers-config`, and any other value that is a path.
+  `LD_LIBRARY_PATH` is not advertised. If that process cannot be read, the
+  command sentence is omitted. On the host, `vault-events llama list` and
   `vault-events llama switch <id>` run the same code without Zenoh (no
   sender check; allowlist, quiet hours, a `flock` shared with the worker,
   and rollback still apply).

@@ -6,13 +6,15 @@
 #       (https://pawelkat.github.io/vault-ontology/id/<device>-<id>).
 # label shown in the caps comment and result notes.
 # path  absolute (or ~/) .gguf, no spaces or quotes.
-# ctx   becomes -c.
-# args  extra llama-server flags for this model. The unit owns -m, -c,
-#       --host, --port, --mcp-servers-config and the Hugging Face flags.
+# ctx          becomes -c.
+# args         extra llama-server flags for this model. The unit owns -m, -c,
+#              --host, --port, --parallel, -ngl, and --mcp-servers-config.
+# bin          optional absolute llama-server path. Omit for the host default.
+# library_path optional directory prepended to LD_LIBRARY_PATH.
 
 [[model]]
 id = "qwen3.5-9b-q5_k_m"
 label = "Qwen3.5-9B Q5_K_M"
 path = "~/models/Qwen3.5-9B-Q5_K_M.gguf"
 ctx = 16384
-args = []
+args = ["--reasoning", "off"]
