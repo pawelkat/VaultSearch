@@ -369,8 +369,9 @@ Zenoh session.
   `list` or `switch <id>` (or `{"op":"list"}` / `{"op":"switch","model":"<id>"}`).
   `<id>` must be in the host allowlist `~/.config/llama-server/models.toml`
   (template `contrib/llama-models.toml.example`); paths, context, extra
-  flags, and an optional per-model `binary` / `ld_library_path` come only
-  from that file, never from the request. `list` is open to
+  flags, and an optional per-model `binary` / `ld_library_path` (aliases
+  `bin` / `library_path`) come only from that file, never from the request.
+  `list` is open to
   any sender. `switch` is `Rejected` unless the request has `approved: true`,
   `from` is in `VAULT_DOORBELL_LLAMA_TRUSTED_SENDERS` (default `koder`), and
   the host's local time is outside `VAULT_DOORBELL_LLAMA_QUIET_HOURS`. A switch
@@ -385,15 +386,24 @@ Zenoh session.
   the env file through a drop-in (`contrib/llama-server.model.conf.example`).
   The env file includes `LLAMA_BIN` (the entry's `binary`, or
   `VAULT_DOORBELL_LLAMA_BIN`, default `~/llama.cpp-build/bin/llama-server`)
-  and optional `LD_LIBRARY_PATH`. The example drop-in starts `${LLAMA_BIN}`.
+  and, when set, `LLAMA_LIBRARY_PATH` plus `LD_LIBRARY_PATH`. The example
+  drop-in starts `contrib/llama-server-model` installed at
+  `~/.local/bin/llama-server-model`, which owns `-m`, `-c`, `-ngl`,
+  `--parallel`, the bind address, and the MCP config. Per-model flags
+  such as `--reasoning off` belong in `models.toml` `args`.
   With that env file present, `vault/caps/<device>` adds `servesModel`
   (`id/<device>-<id>`) and names the live model in `comment`, but only when
   `/props` `model_path` matches the selected file (`--caps-model-env` to
-  override the path). When `models.toml` can be read, the document also
+  override the path). The same `comment` may append a path-free
+  `Command: llama-server …` sentence from the process on the llama URL
+  (public flags only; binary path, model path, `--host`, `--port`,
+  `--mcp-servers-config`, and other path or secret values are dropped).
+  When `models.toml` can be read, the document also
   adds `availableModel` (those IRIs) and a typed `ChatModel` node per
   entry in `@graph` (`label`, `fileName` basename only, `configuredContext`,
-  `hostedOn`). Paths, args and binaries stay out of caps (`--caps-allowlist`
-  to override the allowlist path; a missing file omits `availableModel`).
+  `hostedOn`). Paths, args and binaries stay off those nodes
+  (`--caps-allowlist` to override the allowlist path; a missing file omits
+  `availableModel`).
   On the host, `vault-events llama list` and
   `vault-events llama switch <id>` run the same code without Zenoh (no
   sender check; allowlist, quiet hours, a `flock` shared with the worker,

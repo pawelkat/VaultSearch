@@ -71,8 +71,9 @@ pub struct ModelEntry {
     /// switch writes `VAULT_DOORBELL_LLAMA_BIN` (default
     /// `~/llama.cpp-build/bin/llama-server`) as `LLAMA_BIN`.
     pub binary: Option<PathBuf>,
-    /// Optional `LD_LIBRARY_PATH` for this model (for example a CUDA toolkit
-    /// lib dir). Written into the model env file when set. Never a secret.
+    /// Optional library dir(s) for this model (for example a CUDA toolkit
+    /// lib dir). Written as `LLAMA_LIBRARY_PATH` and `LD_LIBRARY_PATH`.
+    /// Never a secret.
     pub ld_library_path: Option<String>,
 }
 
@@ -92,8 +93,9 @@ struct RawEntry {
     ctx: u32,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default, alias = "bin")]
     binary: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "library_path")]
     ld_library_path: Option<String>,
 }
 
@@ -410,7 +412,8 @@ pub fn render_model_env(entry: &ModelEntry, default_bin: Option<&Path>) -> Strin
         out.push_str(&format!("LLAMA_BIN={}\n", bin.display()));
     }
     if let Some(path) = &entry.ld_library_path {
-        out.push_str(&format!("LD_LIBRARY_PATH={}\n", path));
+        out.push_str(&format!("LLAMA_LIBRARY_PATH={path}\n"));
+        out.push_str(&format!("LD_LIBRARY_PATH={path}\n"));
     }
     out
 }
@@ -1115,6 +1118,7 @@ args = ["--flash-attn", "on"]
             "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
         );
         assert_eq!(map["LD_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
+        assert_eq!(map["LLAMA_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
     }
 
     #[test]
@@ -1152,5 +1156,41 @@ args = []
                 format!("[[model]]\nid = \"ok\"\npath = \"/m/a.gguf\"\nctx = 4096\n{extra}\n");
             assert!(parse_allowlist(&text, home).is_err(), "{extra}");
         }
+    }
+
+    #[test]
+    fn allowlist_accepts_bin_and_library_path_aliases() {
+        let text = r#"
+[[model]]
+id = "bonsai-2.5-27b-q2_0"
+label = "Ternary Bonsai 2.5 27B Q2_0"
+path = "/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf"
+ctx = 32768
+bin = "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+library_path = "/home/pawel/cuda-13.2.0/lib64"
+args = ["--cache-type-k", "q4_0", "--min-p", "0", "-fa", "on"]
+"#;
+        let list = parse_allowlist(text, Path::new("/home/pawel")).unwrap();
+        assert_eq!(
+            list[0].binary.as_deref(),
+            Some(Path::new(
+                "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+            ))
+        );
+        assert_eq!(
+            list[0].ld_library_path.as_deref(),
+            Some("/home/pawel/cuda-13.2.0/lib64")
+        );
+        let map = parse_env_file(&render_model_env(&list[0], None));
+        assert_eq!(
+            map["LLAMA_BIN"],
+            "/home/pawel/llama.cpp-upstream-build/bin/llama-server"
+        );
+        assert_eq!(map["LLAMA_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
+        assert_eq!(map["LD_LIBRARY_PATH"], "/home/pawel/cuda-13.2.0/lib64");
+        assert_eq!(
+            map["LLAMA_EXTRA_ARGS"],
+            "--cache-type-k q4_0 --min-p 0 -fa on"
+        );
     }
 }
