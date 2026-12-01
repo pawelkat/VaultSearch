@@ -124,6 +124,7 @@ mod tests {
             timeout: None,
             callback: Some("grok-bot".into()),
             approved: None,
+            max_turns: None,
             body: "ping".into(),
         }
     }

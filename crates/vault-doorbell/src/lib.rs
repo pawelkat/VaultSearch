@@ -65,6 +65,11 @@ pub async fn start(
         let runner = Runner::GrokCli {
             bin: grok.bin,
             workdir: grok.workdir,
+            max_turns_approved: grok.max_turns_approved,
+            trusted_senders: grok.trusted_senders,
+            allow_dirs: grok.allow_dirs,
+            allow_rules: grok.allow_rules,
+            permission: grok.permission,
         };
         match spawn(session.clone(), grok.settings, runner, writer).await {
             Ok(handle) => handles.push(handle),

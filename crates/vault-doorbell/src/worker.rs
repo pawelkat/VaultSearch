@@ -22,7 +22,7 @@ use crate::model::{
 use crate::plan::{plan_for, Plan};
 use crate::policy::runner_allowed;
 use crate::result::{render_note, result_rel, SharedWriter};
-use crate::runner::{RunError, Runner};
+use crate::runner::{Ended, RunError, Runner, TurnContext};
 use crate::validate::{validate_callback, validate_request, validate_worker};
 use vault_common::session::BoxError;
 
@@ -171,31 +171,14 @@ async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: 
             return;
         }
         Err(()) => {
-            finish(
-                session,
-                live,
-                &req,
-                "Error",
-                Some("could not record the request id"),
-                None,
-                None,
-            )
-            .await;
+            let outcome = bare("Error", Some("could not record the request id"));
+            finish(session, live, &req, &outcome).await;
             return;
         }
         Ok(true) => {}
     }
     let outcome = execute(session, live, runner, &req).await;
-    finish(
-        session,
-        live,
-        &req,
-        outcome.status,
-        outcome.reason,
-        outcome.proxy_note,
-        outcome.result_ref.as_deref(),
-    )
-    .await;
+    finish(session, live, &req, &outcome).await;
 }
 
 struct Outcome {
@@ -203,6 +186,7 @@ struct Outcome {
     reason: Option<&'static str>,
     proxy_note: Option<&'static str>,
     result_ref: Option<String>,
+    grok_session: Option<String>,
 }
 
 fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
@@ -211,6 +195,7 @@ fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
         reason,
         proxy_note: None,
         result_ref: None,
+        grok_session: None,
     }
 }
 
@@ -225,17 +210,36 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
             if let Err(err) = publish_snapshot(session, live).await {
                 tracing::warn!("doorbell busy snapshot was not published: {err}");
             }
-            let result = runner.run(&req.body, timeout).await;
+            let Ended {
+                result,
+                grok_session,
+            } = runner
+                .run_job(
+                    &req.body,
+                    timeout,
+                    TurnContext {
+                        approved: req.approved,
+                        from: &req.from,
+                        max_turns: req.max_turns,
+                    },
+                )
+                .await;
             set_status(live, "Idle");
             if let Err(err) = publish_snapshot(session, live).await {
                 tracing::warn!("doorbell idle snapshot was not published: {err}");
             }
             match result {
-                Ok(text) if !text.is_empty() => store(live, req, "Done", &text, Some("ok")),
-                Ok(_) => bare("Error", Some("the runner returned no message")),
-                Err(RunError::Timeout) => bare("Timeout", Some("the job exceeded its timeout")),
+                Ok(text) if !text.is_empty() => {
+                    store(live, req, "Done", &text, Some("ok"), grok_session)
+                }
+                Ok(_) => {
+                    bare("Error", Some("the runner returned no message")).session(grok_session)
+                }
+                Err(RunError::Timeout) => {
+                    bare("Timeout", Some("the job exceeded its timeout")).session(grok_session)
+                }
                 Err(RunError::Partial { reason, text }) if !text.is_empty() => {
-                    let outcome = store(live, req, "Error", &text, None);
+                    let outcome = store(live, req, "Error", &text, None, grok_session);
                     if outcome.result_ref.is_some() {
                         outcome.with_reason(reason)
                     } else {
@@ -243,7 +247,7 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                     }
                 }
                 Err(RunError::Partial { reason, .. }) | Err(RunError::Failed(reason)) => {
-                    bare("Error", Some(reason))
+                    bare("Error", Some(reason)).session(grok_session)
                 }
             }
         }
@@ -260,11 +264,14 @@ fn store(
     status: &'static str,
     answer: &str,
     proxy_note: Option<&'static str>,
+    grok_session: Option<String>,
 ) -> Outcome {
     let now = time::OffsetDateTime::now_utc();
     let rel = match result_rel(&req.id, now) {
         Ok(rel) => rel,
-        Err(_) => return bare("Error", Some("request id is not a safe file name")),
+        Err(_) => {
+            return bare("Error", Some("request id is not a safe file name")).session(grok_session);
+        }
     };
     let note = render_note(
         req,
@@ -272,6 +279,7 @@ fn store(
         status,
         &now_rfc3339(),
         answer,
+        grok_session.as_deref(),
     );
     match live
         .writer
@@ -282,11 +290,12 @@ fn store(
             reason: None,
             proxy_note,
             result_ref: Some(rel),
+            grok_session,
         },
         Err(err) if err == "result note already exists" => {
-            bare("Error", Some("result note already exists"))
+            bare("Error", Some("result note already exists")).session(grok_session)
         }
-        Err(_) => bare("Error", Some("could not write the result note")),
+        Err(_) => bare("Error", Some("could not write the result note")).session(grok_session),
     }
 }
 
@@ -295,26 +304,30 @@ impl Outcome {
         self.reason = Some(reason);
         self
     }
+
+    fn session(mut self, grok_session: Option<String>) -> Self {
+        self.grok_session = grok_session;
+        self
+    }
 }
 
-async fn finish(
-    session: &Session,
-    live: &Live,
-    req: &Request,
-    status: &str,
-    reason: Option<&str>,
-    proxy_note: Option<&str>,
-    result_ref: Option<&str>,
-) {
-    write_run_log(live, req, status, proxy_note, result_ref);
+async fn finish(session: &Session, live: &Live, req: &Request, outcome: &Outcome) {
+    write_run_log(
+        live,
+        req,
+        outcome.status,
+        outcome.proxy_note,
+        outcome.result_ref.as_deref(),
+        outcome.grok_session.as_deref(),
+    );
     publish_callback(
         session,
         &live.settings.worker_id,
         &req.id,
         req.callback_bot(),
-        status,
-        reason,
-        result_ref,
+        outcome.status,
+        outcome.reason,
+        outcome.result_ref.as_deref(),
     )
     .await;
 }
@@ -441,6 +454,7 @@ fn write_run_log(
     status: &str,
     proxy_note: Option<&str>,
     result_ref: Option<&str>,
+    grok_session: Option<&str>,
 ) {
     let runs = live
         .settings
@@ -463,6 +477,9 @@ fn write_run_log(
     }
     if let Some(path) = result_ref {
         doc["resultRef"] = json!(path);
+    }
+    if let Some(id) = grok_session {
+        doc["grok_session"] = json!(id);
     }
     let _ = fs::write(
         runs.join(format!("{}.json", safe_file_stem(&req.id))),

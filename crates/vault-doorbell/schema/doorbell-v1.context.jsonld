@@ -48,6 +48,10 @@
     "id": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requestId"
     },
+    "maxTurns": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTurns",
+      "@type": "xsd:positiveInteger"
+    },
     "mode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requestMode",
       "@type": "@vocab"

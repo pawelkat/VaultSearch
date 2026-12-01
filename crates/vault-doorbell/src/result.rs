@@ -29,7 +29,14 @@ pub fn result_rel(id: &str, now_utc: OffsetDateTime) -> Result<String, String> {
     Ok(format!("Agents/Results/{year:04}-{month:02}/{id}.md"))
 }
 
-pub fn render_note(req: &Request, worker: &str, status: &str, ts: &str, answer: &str) -> String {
+pub fn render_note(
+    req: &Request,
+    worker: &str,
+    status: &str,
+    ts: &str,
+    answer: &str,
+    grok_session: Option<&str>,
+) -> String {
     let mut out = String::new();
     out.push_str("---\n");
     push_plain(&mut out, "id", &req.id);
@@ -38,6 +45,11 @@ pub fn render_note(req: &Request, worker: &str, status: &str, ts: &str, answer: 
     push_plain(&mut out, "worker", worker);
     push_plain(&mut out, "status", status);
     push_plain(&mut out, "ts", ts);
+    if let Some(id) = grok_session {
+        if !id.is_empty() && !id.contains(|c: char| c.is_whitespace()) {
+            push_plain(&mut out, "grok_session", id);
+        }
+    }
     out.push_str("body: |\n");
     if req.body.is_empty() {
         out.push_str("  \n");
@@ -140,6 +152,7 @@ mod tests {
             timeout: None,
             callback: Some("koder".into()),
             approved: None,
+            max_turns: None,
             body: body.into(),
         }
     }
@@ -166,13 +179,24 @@ mod tests {
             "Done",
             "2026-11-29T22:34:47.363Z",
             "Simon is a person.",
+            None,
         );
         assert!(text.contains("id: who-is-simon-20261129-2334\n"));
         assert!(text.contains("from: koder\n"));
         assert!(text.contains("worker: towerx-qwen\n"));
         assert!(text.contains("status: Done\n"));
+        assert!(!text.contains("grok_session:"));
         assert!(text.contains("body: |\n  Who is Simon?\n"));
         assert!(text.contains("\n---\n\nSimon is a person.\n"));
+        let with_session = render_note(
+            &req("llama-switch-deploy-20261130-1540", "run the note"),
+            "towerx-grok",
+            "Error",
+            "2026-11-30T14:39:00Z",
+            "I will sync the vault first",
+            Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881"),
+        );
+        assert!(with_session.contains("grok_session: 01a22ce4-f0ab-73a0-a495-c150dfc5e881\n"));
     }
 
     struct Mem(Mutex<HashMap<String, Vec<u8>>>);

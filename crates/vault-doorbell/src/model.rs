@@ -35,6 +35,8 @@ pub struct Request {
     pub timeout: Option<String>,
     pub callback: Option<String>,
     pub approved: Option<bool>,
+    /// Optional request cap. The runner clamps it to the worker budget.
+    pub max_turns: Option<u32>,
     pub body: String,
 }
 
@@ -160,6 +162,16 @@ pub fn parse_request(doc: &Value) -> Result<Request, String> {
         Some(Value::Bool(v)) => Some(*v),
         Some(_) => return Err("approved is not a boolean".into()),
     };
+    let max_turns = match obj.get("maxTurns") {
+        None => None,
+        Some(Value::Number(n)) => {
+            let Some(value) = n.as_u64().filter(|v| (1..=u64::from(u32::MAX)).contains(v)) else {
+                return Err("maxTurns must be an integer >= 1".into());
+            };
+            Some(u32::try_from(value).expect("filtered to u32"))
+        }
+        Some(_) => return Err("maxTurns must be an integer >= 1".into()),
+    };
     let body = required_string(obj, "body")?;
     if body.is_empty() {
         return Err("body is empty".into());
@@ -175,6 +187,7 @@ pub fn parse_request(doc: &Value) -> Result<Request, String> {
         timeout: optional_string(obj, "timeout")?,
         callback: optional_string(obj, "callback")?,
         approved,
+        max_turns,
         body,
     })
 }
@@ -216,5 +229,26 @@ mod tests {
         let bare = worker_snapshot("towerx-qwen", "towerx", "QwenProxy", None);
         assert!(bare.get("status").is_none());
         assert!(!serde_json::to_string(&bare).unwrap().contains("null"));
+    }
+
+    #[test]
+    fn parse_reads_optional_max_turns() {
+        let mut doc = json!({
+            "id": "req-1",
+            "from": "koder",
+            "to": "towerx-grok",
+            "mode": "Now",
+            "body": "ping",
+            "approved": true
+        });
+        let req = parse_request(&doc).unwrap();
+        assert_eq!(req.max_turns, None);
+        assert_eq!(req.approved, Some(true));
+        doc["maxTurns"] = json!(4);
+        assert_eq!(parse_request(&doc).unwrap().max_turns, Some(4));
+        doc["maxTurns"] = json!(0);
+        assert!(parse_request(&doc).is_err());
+        doc["maxTurns"] = json!("4");
+        assert!(parse_request(&doc).is_err());
     }
 }
