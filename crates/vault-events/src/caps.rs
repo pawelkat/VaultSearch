@@ -10,6 +10,20 @@
 //! `servesModel` (`id/<device>-<model id>`) and the comment names the live
 //! model. Both appear only when `/props` `model_path` matches that file.
 //!
+//! When the allowlist `~/.config/llama-server/models.toml` can be read, the
+//! provider also gets `availableModel` (those IRIs) and `@graph` holds a
+//! typed `ChatModel` node for each entry (`label`, `fileName` basename only,
+//! `configuredContext`, `hostedOn`). Paths, args and binaries stay off those
+//! nodes and off the document fields. A missing or unreadable allowlist
+//! omits `availableModel`.
+//!
+//! The same `comment` may also append a path-free `Command: llama-server …`
+//! sentence taken from the process listening on the llama URL. That line
+//! keeps public flags and drops the binary path, the model path, `--host`,
+//! `--port`, `--mcp-servers-config`, secrets, and any other value that looks
+//! like a path. `LD_LIBRARY_PATH` is not advertised. If that process cannot
+//! be read, the command sentence is omitted.
+//!
 //! `nCtx` is `default_generation_settings.n_ctx` from llama-server `GET /props`
 //! (TowerX, 2026-11-27: 16384). There is no recorded `maxTokensSuggest` formula,
 //! so that key is omitted.
@@ -47,6 +61,9 @@ pub struct VaultCapsLive {
     pub ready: bool,
     pub n_ctx: Option<u64>,
     pub model: Option<LiveModel>,
+    pub available: Vec<AvailableModel>,
+    /// Path-free `llama-server` flags from the live process, if readable.
+    pub launch: Option<String>,
 }
 
 /// The allowlisted model llama-server is serving now.
@@ -54,6 +71,15 @@ pub struct VaultCapsLive {
 pub struct LiveModel {
     pub id: String,
     pub label: String,
+}
+
+/// One allowlisted chat model, advertised without host paths or flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableModel {
+    pub id: String,
+    pub label: String,
+    pub file_name: String,
+    pub ctx: u64,
 }
 
 /// Where to read readiness. Llama URL must be loopback HTTP.
@@ -64,11 +90,20 @@ pub struct CapsProbe {
     pub timeout: Duration,
     /// `LlamaSwitch` model env file. A missing file leaves the model out.
     pub model_env: Option<PathBuf>,
+    /// `LlamaSwitch` allowlist. A missing or unreadable file leaves
+    /// `availableModel` out of the document.
+    pub allowlist: Option<PathBuf>,
 }
 
 /// `~/.config/llama-server/model.env`.
 pub fn default_model_env() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/llama-server/model.env"))
+}
+
+/// `~/.config/llama-server/models.toml`.
+pub fn default_allowlist() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config/llama-server/models.toml"))
 }
 
 /// `vault/caps/<device>`
@@ -139,15 +174,7 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
     );
     provider.insert("@type".into(), json!("LlmChatProvider"));
     provider.insert("label".into(), json!(identity.label));
-    let comment = match &live.model {
-        Some(model) => format!(
-            "{} Live model: {}.",
-            identity.comment.trim_end(),
-            model.label
-        ),
-        None => identity.comment.clone(),
-    };
-    provider.insert("comment".into(), json!(comment));
+    provider.insert("comment".into(), json!(provider_comment(identity, live)));
     provider.insert(
         "hostedOn".into(),
         json!({
@@ -163,6 +190,16 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
             json!(format!("{ID_BASE}{}-{}", identity.device, model.id)),
         );
     }
+    if !live.available.is_empty() {
+        provider.insert(
+            "availableModel".into(),
+            json!(live
+                .available
+                .iter()
+                .map(|m| format!("{ID_BASE}{}-{}", identity.device, m.id))
+                .collect::<Vec<_>>()),
+        );
+    }
     provider.insert("endpointUrl".into(), json!(identity.endpoint_url));
     provider.insert("transport".into(), json!("ChatProxy"));
     provider.insert("scope".into(), json!("Tailnet"));
@@ -172,10 +209,29 @@ pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -
     if let Some(n_ctx) = live.n_ctx.filter(|n| *n >= 1) {
         provider.insert("nCtx".into(), json!(n_ctx));
     }
+    let mut graph = vec![Value::Object(provider)];
+    for model in &live.available {
+        graph.push(chat_model_node(&identity.device, model));
+    }
     json!({
         "@context": CONTEXT_URL,
         "schemaVersion": SCHEMA_VERSION,
-        "@graph": [Value::Object(provider)],
+        "@graph": graph,
+    })
+}
+
+fn chat_model_node(device: &str, model: &AvailableModel) -> Value {
+    json!({
+        "@id": format!("{ID_BASE}{device}-{}", model.id),
+        "@type": "ChatModel",
+        "label": model.label,
+        "fileName": model.file_name,
+        "configuredContext": model.ctx,
+        "hostedOn": {
+            "@id": format!("{ID_BASE}{device}"),
+            "@type": "Device",
+            "deviceId": device,
+        },
     })
 }
 
@@ -193,11 +249,241 @@ pub fn probe_vault_caps(probe: &CapsProbe) -> VaultCapsLive {
         (Some(path), Some(reply)) if reply.status == 200 => live_model(path, &reply.body),
         _ => None,
     };
+    let available = probe
+        .allowlist
+        .as_ref()
+        .map(|path| load_available(path))
+        .unwrap_or_default();
+    let launch = parse_loopback(&probe.llama_url)
+        .ok()
+        .and_then(|target| launch_params_for_port(target.addr.port()));
     VaultCapsLive {
         ready: llama_ok && search_ok,
         n_ctx,
         model,
+        available,
+        launch,
     }
+}
+
+/// One comment. The live model name and the path-free command are sentences
+/// on the end. Either is left out when it could not be read.
+fn provider_comment(identity: &VaultCapsIdentity, live: &VaultCapsLive) -> String {
+    let launch = live.launch.as_deref().filter(|text| !text.is_empty());
+    if live.model.is_none() && launch.is_none() {
+        return identity.comment.clone();
+    }
+    let mut text = identity.comment.trim_end().to_string();
+    if let Some(model) = &live.model {
+        text.push_str(&format!(" Live model: {}.", model.label));
+    }
+    if let Some(launch) = launch {
+        text.push_str(&format!(" Command: {launch}."));
+    }
+    text
+}
+
+/// `llama-server` argv for the loopback listener on `port`, with local paths
+/// and the bind address removed. `None` when the process is not `llama-server`
+/// or its command line cannot be read.
+fn launch_params_for_port(port: u16) -> Option<String> {
+    let pid = listener_pid(port)?;
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    public_launch_line(&argv)
+}
+
+fn listener_pid(port: u16) -> Option<u32> {
+    let inodes = listen_inodes(port);
+    if inodes.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let text = target.to_string_lossy();
+            let Some(inode) = text
+                .strip_prefix("socket:[")
+                .and_then(|rest| rest.strip_suffix(']'))
+            else {
+                continue;
+            };
+            if inodes.iter().any(|want| want == inode) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn listen_inodes(port: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        out.extend(inodes_in_table(&text, port));
+    }
+    out
+}
+
+fn inodes_in_table(text: &str, port: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 || cols[3] != "0A" {
+            continue;
+        }
+        let Some((addr, port_hex)) = cols[1].rsplit_once(':') else {
+            continue;
+        };
+        let Ok(found) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        if found == port && loopback_hex(addr) {
+            out.push(cols[9].to_string());
+        }
+    }
+    out
+}
+
+/// `127.0.0.1`, `::1`, and the wildcard binds that still accept loopback.
+fn loopback_hex(addr: &str) -> bool {
+    matches!(
+        addr,
+        "0100007F"
+            | "00000000"
+            | "00000000000000000000000001000000"
+            | "00000000000000000000000000000000"
+    )
+}
+
+/// Basename plus the flags a client can repeat. Drops argv0's directory,
+/// model and config paths, `--host`, `--port`, and any value that is not a
+/// short token (so a path cannot sneak through an unknown flag).
+fn public_launch_line(argv: &[String]) -> Option<String> {
+    let bin = argv.first()?.rsplit('/').next().unwrap_or("");
+    if bin != "llama-server" {
+        return None;
+    }
+    let flags = public_flags(&argv[1..]);
+    if flags.is_empty() {
+        return None;
+    }
+    Some(format!("{bin} {flags}"))
+}
+
+fn public_flags(args: &[String]) -> String {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
+        if hides_its_value(arg) {
+            index += 1;
+            if index < args.len() && !is_flag(&args[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        if is_flag(arg) && flag_ok(arg) {
+            if index + 1 < args.len() && !is_flag(&args[index + 1]) {
+                if value_ok(&args[index + 1]) {
+                    out.push(arg.clone());
+                    out.push(args[index + 1].clone());
+                }
+                index += 2;
+                continue;
+            }
+            out.push(arg.clone());
+        }
+        index += 1;
+    }
+    out.join(" ")
+}
+
+fn hides_its_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-m" | "--model"
+            | "--mmproj"
+            | "--lora"
+            | "--log-file"
+            | "--mcp-servers-config"
+            | "--models-dir"
+            | "--chat-template-file"
+            | "--ssl-cert-file"
+            | "--ssl-key-file"
+            | "--secret-file"
+            | "--host"
+            | "--port"
+            | "--api-key"
+            | "--hf-token"
+    )
+}
+
+fn is_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    !rest.is_empty() && rest.parse::<f64>().is_err()
+}
+
+fn flag_ok(flag: &str) -> bool {
+    let name = flag.trim_start_matches('-');
+    !name.is_empty()
+        && name.len() <= 40
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn value_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+}
+
+fn load_available(path: &std::path::Path) -> Vec<AvailableModel> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let Ok(entries) = vault_doorbell::load_allowlist(path, &home) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|e| AvailableModel {
+            id: e.id,
+            label: e.label,
+            file_name: e
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            ctx: u64::from(e.ctx),
+        })
+        .filter(|m| !m.file_name.is_empty() && vault_doorbell::model_id_ok(&m.id))
+        .collect()
 }
 
 /// The model env selection, but only when `/props` `model_path` names the
@@ -423,6 +709,8 @@ mod tests {
                 ready: true,
                 n_ctx: Some(16384),
                 model: None,
+                available: vec![],
+                launch: None,
             },
         );
         assert_eq!(doc["schemaVersion"], 2);
@@ -449,6 +737,8 @@ mod tests {
         assert!(!text.contains("null"));
         assert!(!text.contains("\"tools\""));
         assert!(provider.get("servesModel").is_none());
+        assert!(provider.get("availableModel").is_none());
+        assert_eq!(doc["@graph"].as_array().unwrap().len(), 1);
         assert_eq!(caps_key("towerx"), "vault/caps/towerx");
     }
 
@@ -460,6 +750,8 @@ mod tests {
                 ready: false,
                 n_ctx: None,
                 model: None,
+                available: vec![],
+                launch: None,
             },
         );
         let provider = &doc["@graph"][0];
@@ -478,6 +770,8 @@ mod tests {
                     id: "gemma-4-12b-it-q4_k_m".into(),
                     label: "Gemma 4 12B-it Q4_K_M".into(),
                 }),
+                available: vec![],
+                launch: None,
             },
         );
         let provider = &doc["@graph"][0];
@@ -490,6 +784,98 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("Live model: Gemma 4 12B-it Q4_K_M."));
+        assert!(!provider["comment"].as_str().unwrap().contains("Command:"));
+    }
+
+    #[test]
+    fn comment_states_the_path_free_command() {
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(32768),
+                model: Some(LiveModel {
+                    id: "bonsai-2.5-27b-q2_0".into(),
+                    label: "Ternary Bonsai 2.5 27B Q2_0".into(),
+                }),
+                available: vec![],
+                launch: Some(
+                    "llama-server -ngl 99 -c 32768 --parallel 1 --cache-type-k q4_0 --min-p 0"
+                        .into(),
+                ),
+            },
+        );
+        let comment = doc["@graph"][0]["comment"].as_str().unwrap();
+        assert!(comment.contains("Live model: Ternary Bonsai 2.5 27B Q2_0."));
+        assert!(comment.ends_with(
+            "Command: llama-server -ngl 99 -c 32768 --parallel 1 --cache-type-k q4_0 --min-p 0."
+        ));
+        assert!(!comment.contains('/'));
+    }
+
+    #[test]
+    fn public_launch_line_keeps_flags_and_drops_local_paths() {
+        let argv = [
+            "/home/pawel/llama.cpp-upstream-build/bin/llama-server",
+            "-m",
+            "/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-c",
+            "32768",
+            "--parallel",
+            "1",
+            "--cache-type-k",
+            "q4_0",
+            "--cache-type-v",
+            "q4_0",
+            "-b",
+            "256",
+            "-ub",
+            "64",
+            "--temp",
+            "1.0",
+            "--top-p",
+            "0.95",
+            "--top-k",
+            "20",
+            "--min-p",
+            "0",
+            "--jinja",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8090",
+            "--mcp-servers-config",
+            "/home/pawel/projects/VaultSearch/contrib/mcp.json",
+            "--secret-file",
+            "/home/pawel/.config/token",
+        ]
+        .map(str::to_string);
+        let line = public_launch_line(&argv).unwrap();
+        assert_eq!(
+            line,
+            "llama-server -ngl 99 -fa on -c 32768 --parallel 1 --cache-type-k q4_0 --cache-type-v q4_0 -b 256 -ub 64 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja"
+        );
+        assert!(!line.contains('/'));
+        assert!(!line.contains("127.0.0.1"));
+        assert!(!line.contains("8090"));
+        assert!(!line.contains("LD_LIBRARY_PATH"));
+        assert!(public_launch_line(&["/usr/bin/python3".to_string()]).is_none());
+    }
+
+    #[test]
+    fn tcp_table_inode_matches_loopback_listen() {
+        let text = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4826546 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99 1 0000000000000000 100 0 0 10 0
+   2: 58304F64:01BB 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 7 1 0000000000000000 100 0 0 10 0
+";
+        assert_eq!(inodes_in_table(text, 8080), vec!["4826546".to_string()]);
+        assert!(inodes_in_table(text, 443).is_empty());
     }
 
     #[test]
@@ -509,6 +895,95 @@ mod tests {
         assert!(live_model(&env, other).is_none());
         assert!(live_model(&env, b"{}").is_none());
         assert!(live_model(&dir.path().join("missing.env"), same).is_none());
+    }
+
+    #[test]
+    fn allowlist_adds_available_models_and_chat_model_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("models.toml");
+        std::fs::write(
+            &toml,
+            "[[model]]\n\
+id = \"qwen3.5-9b-q5_k_m\"\n\
+label = \"Qwen3.5-9B Q5_K_M\"\n\
+path = \"/home/pawel/models/Qwen3.5-9B-Q5_K_M.gguf\"\n\
+ctx = 16384\n\
+[[model]]\n\
+id = \"bonsai-2.5-27b-q2_0\"\n\
+label = \"Ternary Bonsai 2.5 27B Q2_0\"\n\
+path = \"/home/pawel/models/Ternary-Bonsai-2.5-27B-Q2_0.gguf\"\n\
+ctx = 32768\n\
+binary = \"/home/pawel/llama.cpp-upstream-build/bin/llama-server\"\n\
+ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
+        )
+        .unwrap();
+        let available = load_available(&toml);
+        assert_eq!(available.len(), 2);
+        assert_eq!(available[0].file_name, "Qwen3.5-9B-Q5_K_M.gguf");
+        assert_eq!(available[1].id, "bonsai-2.5-27b-q2_0");
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(16384),
+                model: Some(LiveModel {
+                    id: "qwen3.5-9b-q5_k_m".into(),
+                    label: "Qwen3.5-9B Q5_K_M".into(),
+                }),
+                available,
+                launch: None,
+            },
+        );
+        let graph = doc["@graph"].as_array().unwrap();
+        assert_eq!(graph.len(), 3);
+        let provider = &graph[0];
+        assert_eq!(
+            provider["servesModel"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx-qwen3.5-9b-q5_k_m"
+        );
+        assert_eq!(
+            provider["availableModel"],
+            json!([
+                "https://pawelkat.github.io/vault-ontology/id/towerx-qwen3.5-9b-q5_k_m",
+                "https://pawelkat.github.io/vault-ontology/id/towerx-bonsai-2.5-27b-q2_0"
+            ])
+        );
+        let bonsai = &graph[2];
+        assert_eq!(
+            bonsai["@id"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx-bonsai-2.5-27b-q2_0"
+        );
+        assert_eq!(bonsai["@type"], "ChatModel");
+        assert_eq!(bonsai["label"], "Ternary Bonsai 2.5 27B Q2_0");
+        assert_eq!(bonsai["fileName"], "Ternary-Bonsai-2.5-27B-Q2_0.gguf");
+        assert_eq!(bonsai["configuredContext"], 32768);
+        assert_eq!(bonsai["hostedOn"]["deviceId"], "towerx");
+        let text = doc.to_string();
+        assert!(!text.contains("/home/pawel"));
+        assert!(!text.contains("llama.cpp-upstream"));
+        assert!(!text.contains("LD_LIBRARY_PATH"));
+        assert!(!text.contains("cuda-13"));
+        assert!(!text.contains("null"));
+    }
+
+    #[test]
+    fn missing_allowlist_omits_available_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("models.toml");
+        assert!(load_available(&missing).is_empty());
+        let doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(16384),
+                model: None,
+                available: load_available(&missing),
+                launch: None,
+            },
+        );
+        let provider = &doc["@graph"][0];
+        assert!(provider.get("availableModel").is_none());
+        assert_eq!(doc["@graph"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -557,6 +1032,7 @@ mod tests {
             search_socket: PathBuf::from("/tmp/vault-search-caps-key-test.sock"),
             timeout: Duration::from_millis(50),
             model_env: None,
+            allowlist: None,
         };
         let devices = ["nitro5", "towerx"];
         let mut _guards = Vec::new();

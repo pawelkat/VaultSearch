@@ -825,6 +825,8 @@ pub struct AgentOpts {
     pub caps_search_socket: PathBuf,
     /// `LlamaSwitch` model env file read by the caps probe (`servesModel`).
     pub caps_model_env: Option<PathBuf>,
+    /// `LlamaSwitch` allowlist read by the caps probe (`availableModel`).
+    pub caps_allowlist: Option<PathBuf>,
 }
 
 /// The agent's network side: session, outgoing blob cache, chunk settings.
@@ -1396,6 +1398,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 search_socket: opts.caps_search_socket.clone(),
                 timeout: Duration::from_secs(2),
                 model_env: opts.caps_model_env.clone(),
+                allowlist: opts.caps_allowlist.clone(),
             };
             match crate::caps::serve(&session, identity.clone(), probe).await {
                 Ok(guard) => Some(guard),

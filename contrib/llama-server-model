@@ -1,0 +1,26 @@
+#!/bin/sh
+# Launch the one model named by ~/.config/llama-server/model.env.
+# systemd loads that file with EnvironmentFile= before starting this script.
+# LLAMA_BIN and LLAMA_LIBRARY_PATH are optional. Per-model flags are
+# LLAMA_EXTRA_ARGS. This script owns -m, -c, -ngl, --parallel, the bind
+# address, and the vault-search MCP config. Shared flags that are not
+# per-model stay here, so --reasoning off belongs in a model's args.
+set -eu
+BIN="${LLAMA_BIN:-$HOME/llama.cpp-build/bin/llama-server}"
+if [ -n "${LLAMA_LIBRARY_PATH:-}" ]; then
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        export LD_LIBRARY_PATH="$LLAMA_LIBRARY_PATH:$LD_LIBRARY_PATH"
+    else
+        export LD_LIBRARY_PATH="$LLAMA_LIBRARY_PATH"
+    fi
+fi
+# shellcheck disable=SC2086
+exec "$BIN" \
+    -m "$LLAMA_MODEL" \
+    -ngl 99 \
+    -c "$LLAMA_CTX" \
+    --parallel 1 \
+    --host 127.0.0.1 \
+    --port 8080 \
+    --mcp-servers-config "$HOME/projects/VaultSearch/contrib/mcp.json" \
+    ${LLAMA_EXTRA_ARGS:-}
