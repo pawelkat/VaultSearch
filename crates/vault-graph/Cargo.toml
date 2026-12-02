@@ -1,0 +1,25 @@
+[package]
+name = "vault-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Spike: Oxigraph SPARQL store over the vault ontology, exposed to Android via UniFFI"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+# Default = in-memory store only (no RocksDB, no C++ toolchain needed).
+default = []
+# Adds Store::open(path): the RocksDB-backed on-disk store. The in-memory store still works too.
+rocksdb = ["oxigraph/rocksdb"]
+
+[dependencies]
+oxigraph = { version = "0.5.13", default-features = false }
+thiserror = "2"
+uniffi = { version = "0.29", features = ["cli"] }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"

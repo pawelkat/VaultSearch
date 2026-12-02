@@ -1,0 +1,389 @@
+//! Feasibility spike: an Oxigraph SPARQL store over the vault's `Ontology/*.ttl`, callable from
+//! Kotlin through UniFFI.
+//!
+//! Each Turtle file is loaded into its own named graph (`urn:vault:file:<name>`) so that every
+//! triple keeps the file it came from. Features:
+//! * default: in-memory store only (`Store::new`), no RocksDB.
+//! * `rocksdb`: additionally `VaultGraph::open(path)` for the on-disk store.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use oxigraph::io::{RdfFormat, RdfParser};
+use oxigraph::model::{GraphName, NamedNode, Quad, Term};
+use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+use oxigraph::store::Store;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum GraphError {
+    #[error("{reason}")]
+    Graph { reason: String },
+}
+
+fn err(e: impl ToString) -> GraphError {
+    GraphError::Graph {
+        reason: e.to_string(),
+    }
+}
+
+/// Outcome of loading Turtle into the store.
+#[derive(uniffi::Record)]
+pub struct LoadReport {
+    pub files: u32,
+    /// Triples added by this call (store length after minus before).
+    pub triples_added: u64,
+    pub elapsed_ms: f64,
+    /// `name: error` per file that failed to parse; other files still load.
+    pub errors: Vec<String>,
+}
+
+/// SELECT/ASK/CONSTRUCT result flattened to strings.
+#[derive(uniffi::Record)]
+pub struct QueryRows {
+    pub vars: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    /// Parse + evaluate + drain all rows.
+    pub elapsed_ms: f64,
+}
+
+#[derive(uniffi::Object)]
+pub struct VaultGraph {
+    store: Store,
+    variant: String,
+}
+
+fn term_str(t: &Term) -> String {
+    match t {
+        Term::NamedNode(n) => n.as_str().to_owned(),
+        Term::BlankNode(b) => format!("_:{}", b.as_str()),
+        Term::Literal(l) => l.value().to_owned(),
+        #[allow(unreachable_patterns)]
+        other => other.to_string(),
+    }
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+fn check_iri(iri: &str) -> Result<NamedNode, GraphError> {
+    NamedNode::new(iri).map_err(|e| err(format!("bad IRI {iri:?}: {e}")))
+}
+
+impl VaultGraph {
+    fn load_into(&self, name: &str, ttl: &[u8]) -> Result<(), GraphError> {
+        let graph = NamedNode::new(format!("urn:vault:file:{name}")).map_err(err)?;
+        let parser = RdfParser::from_format(RdfFormat::Turtle)
+            .with_default_graph(GraphName::NamedNode(graph));
+        let mut loader = self.store.bulk_loader();
+        loader.load_from_slice(parser, ttl).map_err(err)?;
+        loader.commit().map_err(err)
+    }
+
+    fn run(&self, sparql: &str) -> Result<QueryRows, GraphError> {
+        let t0 = Instant::now();
+        let mut prepared = SparqlEvaluator::new().parse_query(sparql).map_err(err)?;
+        // One named graph per source file; queries see them all as the default graph.
+        prepared.dataset_mut().set_default_graph_as_union();
+        let results = prepared.on_store(&self.store).execute().map_err(err)?;
+        let mut vars = Vec::new();
+        let mut rows = Vec::new();
+        match results {
+            QueryResults::Solutions(solutions) => {
+                vars = solutions
+                    .variables()
+                    .iter()
+                    .map(|v| v.as_str().to_owned())
+                    .collect();
+                for sol in solutions {
+                    let sol = sol.map_err(err)?;
+                    rows.push(
+                        vars.iter()
+                            .map(|v| sol.get(v.as_str()).map(term_str).unwrap_or_default())
+                            .collect(),
+                    );
+                }
+            }
+            QueryResults::Boolean(b) => {
+                vars.push("ask".into());
+                rows.push(vec![b.to_string()]);
+            }
+            QueryResults::Graph(triples) => {
+                vars = vec!["s".into(), "p".into(), "o".into()];
+                for t in triples {
+                    let t = t.map_err(err)?;
+                    rows.push(vec![
+                        t.subject.to_string(),
+                        t.predicate.as_str().to_owned(),
+                        term_str(&t.object),
+                    ]);
+                }
+            }
+        }
+        Ok(QueryRows {
+            vars,
+            rows,
+            elapsed_ms: ms(t0),
+        })
+    }
+}
+
+#[uniffi::export]
+impl VaultGraph {
+    /// In-memory store (works in every build).
+    #[uniffi::constructor]
+    pub fn new_in_memory() -> Result<Arc<Self>, GraphError> {
+        Ok(Arc::new(Self {
+            store: Store::new().map_err(err)?,
+            variant: if cfg!(feature = "rocksdb") {
+                "in-memory (lib built with rocksdb)".into()
+            } else {
+                "in-memory (no rocksdb)".into()
+            },
+        }))
+    }
+
+    /// RocksDB-backed on-disk store at `path`. Only available when built with `--features rocksdb`.
+    #[uniffi::constructor]
+    pub fn open_on_disk(path: String) -> Result<Arc<Self>, GraphError> {
+        #[cfg(feature = "rocksdb")]
+        {
+            Ok(Arc::new(Self {
+                store: Store::open(&path).map_err(err)?,
+                variant: "rocksdb on-disk".into(),
+            }))
+        }
+        #[cfg(not(feature = "rocksdb"))]
+        {
+            let _ = path;
+            Err(err("this library was built without the rocksdb feature"))
+        }
+    }
+
+    pub fn variant(&self) -> String {
+        self.variant.clone()
+    }
+
+    /// Load one Turtle document (Android path: Kotlin reads the SAF file, passes the text).
+    pub fn load_turtle(&self, name: String, ttl: String) -> Result<LoadReport, GraphError> {
+        let t0 = Instant::now();
+        let before = self.store.len().map_err(err)?;
+        self.load_into(&name, ttl.as_bytes())?;
+        let after = self.store.len().map_err(err)?;
+        Ok(LoadReport {
+            files: 1,
+            triples_added: (after - before) as u64,
+            elapsed_ms: ms(t0),
+            errors: vec![],
+        })
+    }
+
+    /// Load every `*.ttl` directly inside `dir` (host path); parse errors are collected per file.
+    pub fn load_dir(&self, dir: String) -> Result<LoadReport, GraphError> {
+        let t0 = Instant::now();
+        let before = self.store.len().map_err(err)?;
+        let mut files = 0u32;
+        let mut errors = Vec::new();
+        let mut names: Vec<_> = fs::read_dir(Path::new(&dir))
+            .map_err(err)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "ttl"))
+            .collect();
+        names.sort_by_key(|e| e.file_name());
+        for e in names {
+            let name = e.file_name().to_string_lossy().into_owned();
+            match fs::read(e.path()) {
+                Ok(bytes) => match self.load_into(&name, &bytes) {
+                    Ok(()) => files += 1,
+                    Err(x) => errors.push(format!("{name}: {x}")),
+                },
+                Err(x) => errors.push(format!("{name}: {x}")),
+            }
+        }
+        let after = self.store.len().map_err(err)?;
+        Ok(LoadReport {
+            files,
+            triples_added: (after - before) as u64,
+            elapsed_ms: ms(t0),
+            errors,
+        })
+    }
+
+    /// Insert `n` synthetic dated events (`vault:at` as xsd:dateTime, one every 15 minutes from
+    /// 2026-01-01T00:00:00Z), to exercise typed-literal FILTERs at a realistic note-metadata scale.
+    pub fn synthesize_events(&self, n: u32) -> Result<LoadReport, GraphError> {
+        let t0 = Instant::now();
+        let before = self.store.len().map_err(err)?;
+        let ns = "https://pawelkat.github.io/vault-ontology/ns#";
+        let graph = GraphName::NamedNode(NamedNode::new("urn:vault:file:synthetic").map_err(err)?);
+        let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").map_err(err)?;
+        let event = NamedNode::new(format!("{ns}Event")).map_err(err)?;
+        let at = NamedNode::new(format!("{ns}at")).map_err(err)?;
+        let label = NamedNode::new("http://www.w3.org/2000/01/rdf-schema#label").map_err(err)?;
+        let dt = NamedNode::new("http://www.w3.org/2001/XMLSchema#dateTime").map_err(err)?;
+        let mut quads = Vec::with_capacity(n as usize * 3);
+        for i in 0..n {
+            let s = NamedNode::new(format!("urn:vault:synthetic:event/{i}")).map_err(err)?;
+            let secs = i as u64 * 900;
+            let (days, rem) = (secs / 86400, secs % 86400);
+            // 2026-01-01 + days, via a simple civil-from-days (valid for the ranges used here).
+            let (y, m, d) = civil_from_days(20454 + days as i64);
+            let stamp = format!(
+                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+                rem / 3600,
+                (rem % 3600) / 60,
+                rem % 60
+            );
+            quads.push(Quad::new(s.clone(), rdf_type.clone(), event.clone(), graph.clone()));
+            quads.push(Quad::new(
+                s.clone(),
+                at.clone(),
+                oxigraph::model::Literal::new_typed_literal(stamp, dt.clone()),
+                graph.clone(),
+            ));
+            quads.push(Quad::new(
+                s,
+                label.clone(),
+                oxigraph::model::Literal::new_simple_literal(format!("Event {i}")),
+                graph.clone(),
+            ));
+        }
+        let mut loader = self.store.bulk_loader();
+        loader.load_quads(quads).map_err(err)?;
+        loader.commit().map_err(err)?;
+        let after = self.store.len().map_err(err)?;
+        Ok(LoadReport {
+            files: 0,
+            triples_added: (after - before) as u64,
+            elapsed_ms: ms(t0),
+            errors: vec![],
+        })
+    }
+
+    pub fn triple_count(&self) -> Result<u64, GraphError> {
+        Ok(self.store.len().map_err(err)? as u64)
+    }
+
+    /// Run any SPARQL 1.1 query (SELECT / ASK / CONSTRUCT / DESCRIBE-less).
+    pub fn query(&self, sparql: String) -> Result<QueryRows, GraphError> {
+        self.run(&sparql)
+    }
+
+    /// Everything stated about `iri` as subject, with the file (graph) each statement came from.
+    pub fn definition_of(&self, iri: String) -> Result<QueryRows, GraphError> {
+        let n = check_iri(&iri)?;
+        self.run(&format!(
+            "SELECT ?g ?p ?o WHERE {{ GRAPH ?g {{ {n} ?p ?o }} }} ORDER BY ?g ?p ?o"
+        ))
+    }
+
+    /// Where `iri` is used as an object or as a predicate.
+    pub fn usages(&self, iri: String) -> Result<QueryRows, GraphError> {
+        let n = check_iri(&iri)?;
+        self.run(&format!(
+            "SELECT ?g ?s ?p WHERE {{ GRAPH ?g {{ {{ ?s ?p {n} }} UNION {{ ?s {n} ?o . BIND({n} AS ?p) }} }} }} ORDER BY ?g ?s ?p"
+        ))
+    }
+
+    /// Resident set size of this process in kB (Linux/Android; 0 elsewhere).
+    pub fn process_rss_kb(&self) -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Howard Hinnant's civil_from_days; days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// True when this library was built with the RocksDB-backed on-disk store.
+#[uniffi::export]
+pub fn graph_has_rocksdb() -> bool {
+    cfg!(feature = "rocksdb")
+}
+
+#[uniffi::export]
+pub fn graph_oxigraph_version() -> String {
+    "0.5.13".into()
+}
+
+#[derive(uniffi::Record)]
+pub struct BenchQuery {
+    pub name: String,
+    pub sparql: String,
+}
+
+const PFX: &str = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
+PREFIX owl: <http://www.w3.org/2002/07/owl#>\n\
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n\
+PREFIX vault: <https://pawelkat.github.io/vault-ontology/ns#>\n\
+PREFIX vid: <https://pawelkat.github.io/vault-ontology/id/>\n";
+
+/// The representative queries both the host benchmark and the Android check run.
+/// The two dated ones need `synthesize_events` (the ontology itself has no dated literals).
+#[uniffi::export]
+pub fn graph_bench_queries() -> Vec<BenchQuery> {
+    let q = |name: &str, body: &str| BenchQuery {
+        name: name.into(),
+        sparql: format!("{PFX}{body}"),
+    };
+    vec![
+        q(
+            "classes with labels",
+            "SELECT ?c ?l WHERE { ?c a owl:Class . OPTIONAL { ?c rdfs:label ?l } } ORDER BY ?c",
+        ),
+        q(
+            "devices + note counts (join, aggregate)",
+            "SELECT ?d ?l (COUNT(?n) AS ?notes) WHERE { ?d a vault:Device ; rdfs:label ?l . \
+             OPTIONAL { ?d vault:vaultNote ?n } } GROUP BY ?d ?l ORDER BY ?l",
+        ),
+        q(
+            "subclass closure (property path)",
+            "SELECT ?c ?sup WHERE { ?c rdfs:subClassOf+ ?sup } ORDER BY ?c ?sup",
+        ),
+        q(
+            "label contains 'nitro' (string filter)",
+            "SELECT ?s ?l WHERE { ?s rdfs:label ?l . FILTER(CONTAINS(LCASE(STR(?l)), \"nitro\")) }",
+        ),
+        q(
+            "dateTime range count (needs synthetic)",
+            "SELECT (COUNT(?e) AS ?n) WHERE { ?e vault:at ?t . \
+             FILTER(?t >= \"2026-03-01T00:00:00Z\"^^xsd:dateTime && ?t < \"2026-03-08T00:00:00Z\"^^xsd:dateTime) }",
+        ),
+        q(
+            "dateTime ORDER BY DESC LIMIT 5 (needs synthetic)",
+            "SELECT ?e ?t WHERE { ?e a vault:Event ; vault:at ?t } ORDER BY DESC(?t) LIMIT 5",
+        ),
+    ]
+}
+
+/// IRIs the benchmark feeds to `definition_of` / `usages`.
+#[uniffi::export]
+pub fn graph_bench_iris() -> Vec<String> {
+    vec![
+        "https://pawelkat.github.io/vault-ontology/id/nitro5".into(),
+        "https://pawelkat.github.io/vault-ontology/ns#vaultNote".into(),
+        "https://pawelkat.github.io/vault-ontology/ns#Device".into(),
+    ]
+}
