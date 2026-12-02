@@ -16,9 +16,10 @@ vault's `Ontology/*.ttl`, callable from Kotlin through UniFFI. Not wired into va
 ```sh
 # Android arm64, in-memory only
 cargo ndk -t arm64-v8a -P 30 -o out/jniLibs build --release -p vault-graph
-# Android arm64, RocksDB-capable (static libc++ so no libc++_shared.so is needed)
+# Android arm64, RocksDB-capable (links shared libc++; also package libc++_shared.so)
 export LIBCLANG_PATH=<dir containing libclang.so>
-CXXSTDLIB=c++_static cargo ndk -t arm64-v8a -P 30 -o out/jniLibs build --release -p vault-graph --features rocksdb
+cargo ndk -t arm64-v8a -P 30 -o out/jniLibs build --release -p vault-graph --features rocksdb
+# build.rs adds -lc++; copy the NDK's libc++_shared.so into the same jniLibs/arm64-v8a folder
 # Kotlin bindings from the built library
 cargo run -p vault-graph --bin uniffi-bindgen -- generate --library <libvault_graph.so> --language kotlin \
   --out-dir out/kt --config crates/vault-graph/uniffi.toml
@@ -31,3 +32,7 @@ Host benchmark: `cargo run --release -p vault-graph --example bench -- <Ontology
 `spareval` 0.2.9 accepts `md-5`/`sha1` `>=0.10, <0.12` but `sha2` resolves to 0.10 (via `oxrdf`), so a fresh
 resolve can mix `digest` 0.10 and 0.11 and fail to compile (`Sha256: Digest` not satisfied). Cargo.lock pins
 `md-5` and `sha1` to 0.10.6 to keep one `digest`. The `sha256_and_md5_functions_link` test guards this.
+
+## Android link
+
+The RocksDB cdylib must be linked with the NDK's **shared** `libc++` (`-lc++`, added by `build.rs`) and `libc++_shared.so` must be packaged next to `libvault_graph.so`. rustc does not add that dependency on its own. Do not use `rustc-link-lib=static=c++_static`: Cargo emits `-Bstatic`, which also statically links `libc.a` into the .so and drops `DT_NEEDED libc.so`. The in-memory-only build has no C++ and does not need this.
