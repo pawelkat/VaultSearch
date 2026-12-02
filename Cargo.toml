@@ -9,6 +9,7 @@ members = [
     "crates/vault-events",
     "crates/vault-common",
     "crates/vault-doorbell",
+    "crates/vault-graph",
 ]
 
 [workspace.package]
