@@ -25,7 +25,7 @@ RocksDB builds needed: a libclang for bindgen (`LIBCLANG_PATH`); cargo-ndk suppl
 No source changes to oxigraph or oxrocksdb-sys were needed.
 
 ## Host (x86_64, release), 13 ontology files
-See `host-mem.txt`/`host-rocks.txt` content below; 2,038 triples from 13 files; no dated literals in the ontology,
+2,038 triples from 13 files; no dated literals in the ontology,
 so 20,000 synthetic `vault:at` xsd:dateTime events (60,000 triples) were added.
 
 in-memory: load 5.4 ms; synthetic 103 ms. Median query ms: classes+labels 0.10, devices join/aggregate 0.07,
