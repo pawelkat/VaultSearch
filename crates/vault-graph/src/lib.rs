@@ -41,6 +41,23 @@ pub struct LoadReport {
     pub errors: Vec<String>,
 }
 
+/// One loaded source file (its named graph) and how many triples it holds.
+#[derive(Debug, uniffi::Record)]
+pub struct FileInfo {
+    /// Vault-relative path as passed to `load_file`.
+    pub path: String,
+    pub triples: u64,
+}
+
+/// Outcome of `load_file`.
+#[derive(Debug, uniffi::Record)]
+pub struct FileLoadReport {
+    pub path: String,
+    /// Triples now in this file's graph.
+    pub triples: u64,
+    pub elapsed_ms: f64,
+}
+
 /// SELECT/ASK/CONSTRUCT result flattened to strings.
 #[derive(uniffi::Record)]
 pub struct QueryRows {
@@ -70,13 +87,48 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
+const FILE_GRAPH_PREFIX: &str = "urn:vault:file:";
+
+/// Graph IRI for a vault path. Anything outside `[A-Za-z0-9-._~/:]` is percent-encoded so any
+/// path (spaces, umlauts, `#`) yields a valid IRI; `file_path_of` reverses it.
+fn file_graph_iri(path: &str) -> String {
+    let mut out = String::from(FILE_GRAPH_PREFIX);
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn file_path_of(graph_iri: &str) -> Option<String> {
+    let enc = graph_iri.strip_prefix(FILE_GRAPH_PREFIX)?;
+    let bytes = enc.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = enc.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn check_iri(iri: &str) -> Result<NamedNode, GraphError> {
     NamedNode::new(iri).map_err(|e| err(format!("bad IRI {iri:?}: {e}")))
 }
 
 impl VaultGraph {
     fn load_into(&self, name: &str, ttl: &[u8]) -> Result<(), GraphError> {
-        let graph = NamedNode::new(format!("urn:vault:file:{name}")).map_err(err)?;
+        let graph = NamedNode::new(file_graph_iri(name)).map_err(err)?;
         let parser = RdfParser::from_format(RdfFormat::Turtle)
             .with_default_graph(GraphName::NamedNode(graph));
         let mut loader = self.store.bulk_loader();
@@ -180,6 +232,67 @@ impl VaultGraph {
             elapsed_ms: ms(t0),
             errors: vec![],
         })
+    }
+
+    /// Load (or replace) one Turtle file as the named graph `urn:vault:file:<path>`.
+    ///
+    /// The whole document is parsed first; on a parse error the store is left unchanged (a previously
+    /// loaded version of the same path stays) and the error carries the parser's line/column message.
+    /// On success the file's old graph is dropped and the new triples inserted, so re-loading a changed
+    /// file never leaves stale triples. An empty document still registers the (empty) graph.
+    pub fn load_file(&self, path: String, ttl: String) -> Result<FileLoadReport, GraphError> {
+        let t0 = Instant::now();
+        let graph = check_iri(&file_graph_iri(&path))?;
+        let gn = GraphName::NamedNode(graph.clone());
+        let quads = RdfParser::from_format(RdfFormat::Turtle)
+            .with_default_graph(gn)
+            .for_slice(ttl.as_bytes())
+            .collect::<Result<Vec<Quad>, _>>()
+            .map_err(err)?;
+        self.store.remove_named_graph(&graph).map_err(err)?;
+        self.store.insert_named_graph(&graph).map_err(err)?;
+        self.store.extend(quads).map_err(err)?;
+        // Duplicate triples inside one document collapse, so report what the store really holds.
+        let stored = self.file_triple_count(path.clone())?;
+        Ok(FileLoadReport {
+            path,
+            triples: stored,
+            elapsed_ms: ms(t0),
+        })
+    }
+
+    /// Drop a file's graph. Returns how many triples it held (0 if it was not loaded).
+    pub fn remove_file(&self, path: String) -> Result<u64, GraphError> {
+        let graph = check_iri(&file_graph_iri(&path))?;
+        let n = self.file_triple_count(path)?;
+        self.store.remove_named_graph(&graph).map_err(err)?;
+        Ok(n)
+    }
+
+    /// Triples in one file's graph (0 when not loaded).
+    pub fn file_triple_count(&self, path: String) -> Result<u64, GraphError> {
+        let graph = check_iri(&file_graph_iri(&path))?;
+        let mut n = 0u64;
+        for q in self.store.quads_for_pattern(None, None, None, Some(oxigraph::model::GraphNameRef::NamedNode(graph.as_ref()))) {
+            q.map_err(err)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Every loaded file graph (from `load_file` or `load_turtle`/`load_dir`) with its triple count,
+    /// sorted by path. Graphs that are not `urn:vault:file:` ones (none today) are skipped.
+    pub fn loaded_files(&self) -> Result<Vec<FileInfo>, GraphError> {
+        let mut out = Vec::new();
+        for g in self.store.named_graphs() {
+            let g = g.map_err(err)?;
+            let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g else { continue };
+            let Some(path) = file_path_of(n.as_str()) else { continue };
+            let triples = self.file_triple_count(path.clone())?;
+            out.push(FileInfo { path, triples });
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     /// Load every `*.ttl` directly inside `dir` (host path); parse errors are collected per file.
