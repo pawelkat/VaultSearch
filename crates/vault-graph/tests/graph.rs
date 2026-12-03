@@ -72,3 +72,63 @@ fn rocksdb_roundtrip() {
     assert_eq!(g.triple_count().unwrap(), 8);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+const TTL_B: &str = r#"
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <http://example.org/> .
+ex:a rdfs:label "a" .
+ex:b rdfs:label "b" .
+"#;
+
+#[test]
+fn load_file_counts_replaces_and_removes() {
+    let g = VaultGraph::new_in_memory().unwrap();
+    let r = g.load_file("Ontology/core.ttl".into(), TTL.into()).unwrap();
+    assert_eq!((r.path.as_str(), r.triples), ("Ontology/core.ttl", 8));
+    g.load_file("Ontology/other.ttl".into(), TTL_B.into()).unwrap();
+    let files = g.loaded_files().unwrap();
+    let got: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.triples)).collect();
+    assert_eq!(got, [("Ontology/core.ttl", 8), ("Ontology/other.ttl", 2)]);
+    assert_eq!(g.triple_count().unwrap(), 10);
+
+    // Reloading a changed file replaces its triples (no stale ones, no duplicates).
+    let r = g.load_file("Ontology/other.ttl".into(), "@prefix ex: <http://example.org/> . ex:c ex:p ex:d .".into()).unwrap();
+    assert_eq!(r.triples, 1);
+    assert_eq!(g.file_triple_count("Ontology/other.ttl".into()).unwrap(), 1);
+    assert_eq!(g.triple_count().unwrap(), 9);
+    let same = g.load_file("Ontology/core.ttl".into(), TTL.into()).unwrap();
+    assert_eq!(same.triples, 8);
+    assert_eq!(g.triple_count().unwrap(), 9);
+
+    assert_eq!(g.remove_file("Ontology/other.ttl".into()).unwrap(), 1);
+    assert_eq!(g.remove_file("Ontology/other.ttl".into()).unwrap(), 0);
+    assert_eq!(g.loaded_files().unwrap().len(), 1);
+    assert_eq!(g.triple_count().unwrap(), 8);
+}
+
+#[test]
+fn load_file_error_keeps_previous_version_and_reports_position() {
+    let g = VaultGraph::new_in_memory().unwrap();
+    g.load_file("a.ttl".into(), TTL_B.into()).unwrap();
+    let e = g.load_file("a.ttl".into(), "@prefix ex: <http://example.org/> .\nex:a ex:p .\nex:b".into()).unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("line 2"), "expected a line number in {msg:?}");
+    assert_eq!(g.file_triple_count("a.ttl".into()).unwrap(), 2, "failed load must not change the store");
+    // A never-loaded path that fails leaves no graph behind.
+    assert!(g.load_file("b.ttl".into(), "nope".into()).is_err());
+    assert_eq!(g.loaded_files().unwrap().len(), 1);
+}
+
+#[test]
+fn empty_file_and_odd_paths_roundtrip() {
+    let g = VaultGraph::new_in_memory().unwrap();
+    let odd = "Notes/Über uns #1 100%.ttl";
+    let r = g.load_file(odd.into(), "# nothing here\n".into()).unwrap();
+    assert_eq!(r.triples, 0);
+    let files = g.loaded_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, odd);
+    // load_turtle shares the graph naming, so its files are listed too.
+    g.load_turtle("t.ttl".into(), TTL.into()).unwrap();
+    assert!(g.loaded_files().unwrap().iter().any(|f| f.path == "t.ttl" && f.triples == 8));
+}
