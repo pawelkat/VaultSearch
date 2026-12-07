@@ -34,8 +34,8 @@ mod worker;
 
 pub use bridge::Handle as BridgeHandle;
 pub use config::{
-    config_path, grok_diag_mode, load, load_bridge, load_llama, webhooks_path, BridgeSettings,
-    Host, LlamaWorker, Settings,
+    config_path, grok_diag_mode, host_from, load, load_bridge, load_llama, webhooks_path,
+    BridgeSettings, Host, LlamaWorker, Settings,
 };
 pub use diag::{redact_env_value, report as diag_report, DiagOptions};
 pub use llama::{
@@ -44,12 +44,12 @@ pub use llama::{
 };
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
 pub use notes::{frontmatter, result_status, NoteJob, REQUESTS_DIR};
-pub use runtime::{
-    node_worker_id, runtime_document, runtime_nodes, BuildInfo, CAPS_CONTEXT_URL, CAPS_ID_BASE,
-    ONTOLOGY_VERSION,
-};
 pub use result::{owned_in_progress, walk_md, DirNoteWriter, NoteWriter, SharedWriter};
 pub use runner::{GrokExec, RunError, Runner};
+pub use runtime::{
+    doorbell_settings_of, node_worker_id, runtime_document, runtime_line, runtime_nodes, BuildInfo,
+    DoorbellSettings, CAPS_CONTEXT_URL, CAPS_ID_BASE, ONTOLOGY_VERSION,
+};
 pub use validate::{
     validate_callback, validate_caps, validate_request, validate_request_note,
     validate_result_note, validate_worker,

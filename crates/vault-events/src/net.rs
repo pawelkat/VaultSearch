@@ -21,9 +21,21 @@ pub use vault_common::session::{
     CLI_REQUESTER, DEFAULT_PORT, UNKNOWN_REQUESTER,
 };
 
-/// `<crate version>+<git short sha>` of this build.
+/// `<crate version>+<git short sha>` of this build. Presence keeps a
+/// `-dirty` suffix. Caps does not: see [`doorbell_build`].
 pub fn build_version() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("VAULT_EVENTS_GIT"))
+}
+
+/// Build identity for caps `WorkerRuntime` nodes. A dirty or unknown
+/// checkout reports `vault-events <version>` and no `gitCommit`.
+pub fn doorbell_build() -> vault_doorbell::BuildInfo {
+    vault_doorbell::BuildInfo::new(
+        "vault-events",
+        env!("CARGO_PKG_VERSION"),
+        env!("VAULT_EVENTS_GIT"),
+        env!("VAULT_EVENTS_GIT_FULL"),
+    )
 }
 
 /// Publish one event, blocking under congestion instead of dropping it, and

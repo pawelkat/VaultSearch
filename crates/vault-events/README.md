@@ -436,6 +436,20 @@ Zenoh session.
   `vault-events llama switch <id>` run the same code without Zenoh (no
   sender check; allowlist, quiet hours, a `flock` shared with the worker,
   and rollback still apply).
+- **Worker runtime.** Each doorbell worker that actually started adds one
+  caps v2 `WorkerRuntime` node to `vault/caps/<device>`, appended to
+  `@graph` after the provider and any `ChatModel` nodes. Every worker
+  reports `binaryVersion`, `gitCommit` and `ontologyVersion`. A Grok worker
+  also reports the effective `outputMode`, `diagMode`, `finishGraceSecs`,
+  `permissionMode` and `trustedSenders`. `trustedSenders` is only reported.
+  A field that cannot be read is left out, never written as `null`. A dirty
+  or unknown build reports `binaryVersion` as `vault-events 0.1.0` and
+  omits `gitCommit`. With workers running and no `--caps-endpoint`, the
+  agent serves a document that holds only those nodes. `vault-events
+  doorbell-settings` prints one line per configured worker from the same
+  config file and does not open Zenoh; `--json` pretty-prints that
+  runtime-only document. A rejected worker is named on stderr and left out.
+  The notes-only worker does not publish caps; use `doorbell-settings` there.
 - **Vaultgram request notes** (on by default for every worker above;
   `VAULT_DOORBELL_NOTES=0` turns it off, `VAULT_DOORBELL_NOTE_SCAN_SECS`
   sets the period, default 180, 30..3600). Each worker scans

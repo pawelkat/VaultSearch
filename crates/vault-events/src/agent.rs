@@ -820,7 +820,9 @@ pub struct AgentOpts {
     pub hub_wait: Duration,
     /// After the hub token reappears, wait this long before catching up.
     pub catchup_debounce: Duration,
-    /// When set, answer `vault/caps/<device>` for vault search only.
+    /// When set, answer `vault/caps/<device>` for vault search. Running
+    /// doorbell workers append `WorkerRuntime` nodes. Without this, those
+    /// nodes are still served on their own when any worker started.
     pub caps: Option<crate::caps::VaultCapsIdentity>,
     /// Loopback llama-server base URL used by the caps probe.
     pub caps_llama_url: String,
@@ -1432,7 +1434,7 @@ pub async fn run_notes_only(
         claims: claims::claims_dir(&state_dir),
         max_bytes,
     });
-    let handles = match vault_doorbell::start(&session, writer).await? {
+    let handles = match vault_doorbell::start(&session, writer, &net::doorbell_build()).await? {
         Some(handles) => handles,
         None => {
             return Err("the doorbell module is off (VAULT_DOORBELL_ENABLE=1 is not set)".into())
@@ -1519,44 +1521,64 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 None
             }
         };
-    let _caps = match &opts.caps {
-        Some(identity) => {
-            let probe = crate::caps::CapsProbe {
-                llama_url: opts.caps_llama_url.clone(),
-                search_socket: opts.caps_search_socket.clone(),
-                timeout: Duration::from_secs(2),
-                model_env: opts.caps_model_env.clone(),
-                allowlist: opts.caps_allowlist.clone(),
-            };
-            match crate::caps::serve(&session, identity.clone(), probe).await {
-                Ok(guard) => Some(guard),
-                Err(e) => {
-                    tracing::warn!("caps queryable not declared: {e}");
-                    None
-                }
-            }
-        }
-        None => None,
-    };
     // Doorbell workers share this session. Disabled unless the host config
     // sets VAULT_DOORBELL_ENABLE=1. A doorbell failure must not stop sync.
     // Result notes are claimed as the worker id, then written into the vault.
+    // Workers start before caps so only a worker that actually started
+    // contributes a WorkerRuntime node.
     let doorbell_writer: vault_doorbell::SharedWriter = Arc::new(AgentNoteWriter {
         vault: vault.clone(),
         claims: claims::claims_dir(&opts.state_dir),
         max_bytes: opts.max_bytes,
     });
-    let _doorbell = match vault_doorbell::start(&session, doorbell_writer).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            tracing::warn!("doorbell module not started: {e}");
-            None
-        }
-    };
+    let _doorbell =
+        match vault_doorbell::start(&session, doorbell_writer, &net::doorbell_build()).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::warn!("doorbell module not started: {e}");
+                None
+            }
+        };
     // Vaultgram: each catch-up wakes the workers' request-note scan.
     if let Some(handles) = &_doorbell {
         core.on_caught_up = handles.iter().map(|h| h.note_trigger()).collect();
     }
+    let runtime_nodes: Vec<serde_json::Value> = _doorbell
+        .as_ref()
+        .map(|handles| {
+            handles
+                .iter()
+                .filter_map(|handle| handle.runtime().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_runtime = !runtime_nodes.is_empty();
+    let _caps = if let Some(identity) = &opts.caps {
+        let probe = crate::caps::CapsProbe {
+            llama_url: opts.caps_llama_url.clone(),
+            search_socket: opts.caps_search_socket.clone(),
+            timeout: Duration::from_secs(2),
+            model_env: opts.caps_model_env.clone(),
+            allowlist: opts.caps_allowlist.clone(),
+        };
+        match crate::caps::serve(&session, identity.clone(), probe, runtime_nodes).await {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                tracing::warn!("caps queryable not declared: {e}");
+                None
+            }
+        }
+    } else if has_runtime {
+        match crate::caps::serve_runtime(&session, &opts.device, runtime_nodes).await {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                tracing::warn!("caps queryable not declared: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Callback bridge: VAULT_DOORBELL_BRIDGE=1. A lock keeps only one of
     // the hub or this agent running it. A failure must not stop sync.
     let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {

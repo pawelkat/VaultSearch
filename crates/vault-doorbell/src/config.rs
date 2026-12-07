@@ -1152,4 +1152,41 @@ mod tests {
             assert!(host.grok_skip.unwrap().contains(key), "{key}={bad}");
         }
     }
+
+    #[test]
+    fn diag_mode_is_off_unless_it_is_1_or_pong() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "off"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "1".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "1"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "pong".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "pong"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "Pong".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "pong"
+        );
+        for bad in ["", "yes", "0", "on"] {
+            map.insert("VAULT_DOORBELL_GROK_DIAG".into(), bad.into());
+            assert_eq!(
+                host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+                "off",
+                "{bad:?}"
+            );
+        }
+    }
 }
