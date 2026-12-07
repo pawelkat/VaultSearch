@@ -342,7 +342,20 @@ Zenoh session.
   `--env` adds the environment with secret-looking values redacted; `--pong`
   runs one real job through the worker's own runner. Setting
   `VAULT_DOORBELL_GROK_DIAG=1` (or `pong`) in `config.env` logs the same
-  report at worker start (`target: doorbell_diag`).
+  report at worker start (`target: doorbell_diag`). It runs before the
+  worker starts scanning (the `pong` job is capped at 120 s), so it never
+  overlaps a job.
+- **Grok child handling.** One grok child runs at a time per worker
+  process (a process-wide lock held across a job and its refusal
+  follow-up). `RUST_LOG` is removed from grok's environment: at `info` grok
+  logs whole requests to stderr. stdout and stderr are read concurrently to
+  their end; only a bounded stderr tail is kept. grok runs with
+  `--output-format stream-json`: its `result` line says the run finished.
+  If grok has not exited `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS` (default
+  20) after that line, the run is finished with that answer and the
+  process group is killed. `VAULT_DOORBELL_GROK_OUTPUT=plain` goes back to
+  plain output, which has no finish signal and runs to the exit or the
+  deadline.
 - **Grok worker** (`VAULT_DOORBELL_GROK_ENABLE=1` in the same file): runner
   `GrokCli` on that session. The prompt is a temp file. Every run passes
   `--no-memory`, `--prompt-file`, and `--session-id`. It does not pass

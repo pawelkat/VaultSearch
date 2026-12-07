@@ -17,6 +17,7 @@ mod context;
 mod deliver;
 mod diag;
 mod duration;
+mod grok_io;
 mod keys;
 mod llama;
 mod model;
@@ -43,7 +44,7 @@ pub use llama::{
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
 pub use notes::{frontmatter, result_status, NoteJob, REQUESTS_DIR};
 pub use result::{owned_in_progress, walk_md, DirNoteWriter, NoteWriter, SharedWriter};
-pub use runner::{RunError, Runner};
+pub use runner::{GrokExec, RunError, Runner};
 pub use validate::{
     validate_callback, validate_request, validate_request_note, validate_result_note,
     validate_worker,
@@ -54,6 +55,7 @@ pub use worker::{
 };
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use vault_common::session::BoxError;
 use zenoh::Session;
@@ -100,13 +102,15 @@ pub async fn start(
                 env: false,
                 net: true,
                 pong: mode == "pong",
-                pong_timeout: grok.settings.default_timeout,
+                // A hung startup pong must not hold the worker back for long.
+                pong_timeout: grok.settings.default_timeout.min(Duration::from_secs(120)),
             };
-            tokio::spawn(async move {
-                for line in diag::report(opts).await {
-                    tracing::info!(target: "doorbell_diag", "{line}");
-                }
-            });
+            // Before the worker starts scanning, so the diagnostics and a
+            // job never run grok at the same time. Jobs are also serialized
+            // by the runner itself.
+            for line in diag::report(opts).await {
+                tracing::info!(target: "doorbell_diag", "{line}");
+            }
         }
         let runner = Runner::GrokCli {
             bin: grok.bin,
@@ -116,6 +120,7 @@ pub async fn start(
             allow_dirs: grok.allow_dirs,
             allow_rules: grok.allow_rules,
             permission: grok.permission,
+            exec: grok.exec,
         };
         match spawn(session.clone(), grok.settings, runner, writer).await {
             Ok(handle) => handles.push(handle),

@@ -401,6 +401,7 @@ pub async fn report(opts: DiagOptions) -> Vec<String> {
                     allow_dirs: Vec::new(),
                     allow_rules: Vec::new(),
                     permission: g.permission,
+                    exec: g.exec,
                 };
                 let t = Instant::now();
                 let ended = runner

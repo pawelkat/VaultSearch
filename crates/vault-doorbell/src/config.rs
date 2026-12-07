@@ -14,7 +14,7 @@ use vault_common::session::BoxError;
 
 use crate::keys::is_slug;
 use crate::plan::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
-use crate::runner::GrokPermission;
+use crate::runner::{GrokExec, GrokPermission};
 
 /// One worker. `proxy_url` is the Qwen chat proxy. It is empty for Grok.
 #[derive(Debug, Clone)]
@@ -129,6 +129,8 @@ pub struct GrokWorker {
     /// `VAULT_DOORBELL_GROK_PERMISSION_MODE`: `restricted` (default) or
     /// `full`. Applies to approved runs from trusted senders only.
     pub permission: GrokPermission,
+    /// `VAULT_DOORBELL_GROK_OUTPUT` and `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS`.
+    pub exec: GrokExec,
 }
 
 const KEYS: &[&str] = &[
@@ -151,6 +153,8 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_ALLOW_RULES",
     "VAULT_DOORBELL_GROK_PERMISSION_MODE",
     "VAULT_DOORBELL_GROK_DIAG",
+    "VAULT_DOORBELL_GROK_OUTPUT",
+    "VAULT_DOORBELL_GROK_FINISH_GRACE_SECS",
     "VAULT_DOORBELL_LLAMA_ENABLE",
     "VAULT_DOORBELL_LLAMA_WORKER",
     "VAULT_DOORBELL_LLAMA_MODELS",
@@ -536,6 +540,10 @@ fn grok_worker(
             }
         },
     };
+    let exec = match grok_exec(file) {
+        Ok(exec) => exec,
+        Err(err) => return (None, Some(err)),
+    };
     (
         Some(GrokWorker {
             settings: Settings {
@@ -554,9 +562,40 @@ fn grok_worker(
             allow_dirs,
             allow_rules,
             permission,
+            exec,
         }),
         None,
     )
+}
+
+/// `VAULT_DOORBELL_GROK_OUTPUT` is `stream-json` (default) or `plain`.
+/// `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS` (1 to 3600, default 20) is how
+/// long grok may take to exit after its `result` line.
+fn grok_exec(file: &BTreeMap<String, String>) -> Result<GrokExec, String> {
+    let mut exec = GrokExec::default();
+    match merged(file, "VAULT_DOORBELL_GROK_OUTPUT")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("stream-json") => {}
+        Some("plain") => exec.stream_json = false,
+        Some(_) => {
+            return Err("VAULT_DOORBELL_GROK_OUTPUT must be stream-json or plain".into());
+        }
+    }
+    if let Some(text) = merged(file, "VAULT_DOORBELL_GROK_FINISH_GRACE_SECS") {
+        match text.trim().parse::<u64>() {
+            Ok(secs) if (1..=3600).contains(&secs) => {
+                exec.finish_grace = Duration::from_secs(secs);
+            }
+            _ => {
+                return Err(
+                    "VAULT_DOORBELL_GROK_FINISH_GRACE_SECS must be a number from 1 to 3600".into(),
+                );
+            }
+        }
+    }
+    Ok(exec)
 }
 
 /// Missing `VAULT_DOORBELL_GROK_TIMEOUT_SECS` uses 30 minutes, not the
@@ -1062,6 +1101,37 @@ mod tests {
             assert!(host.grok.is_none(), "{bad}");
             assert!(host.grok_skip.unwrap().contains("PERMISSION_MODE"), "{bad}");
             assert_eq!(host.qwen.as_ref().unwrap().worker_id, "towerx-qwen");
+        }
+    }
+
+    #[test]
+    fn grok_output_and_finish_grace_have_defaults_and_reject_typos() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert_eq!(grok.exec, GrokExec::default());
+        assert!(grok.exec.stream_json);
+        assert_eq!(grok.exec.finish_grace, Duration::from_secs(20));
+        map.insert("VAULT_DOORBELL_GROK_OUTPUT".into(), "plain".into());
+        map.insert("VAULT_DOORBELL_GROK_FINISH_GRACE_SECS".into(), "45".into());
+        let grok = host_from(&map).unwrap().unwrap().grok.unwrap();
+        assert!(!grok.exec.stream_json);
+        assert_eq!(grok.exec.finish_grace, Duration::from_secs(45));
+        for (key, bad) in [
+            ("VAULT_DOORBELL_GROK_OUTPUT", "json"),
+            ("VAULT_DOORBELL_GROK_FINISH_GRACE_SECS", "0"),
+            ("VAULT_DOORBELL_GROK_FINISH_GRACE_SECS", "soon"),
+            ("VAULT_DOORBELL_GROK_FINISH_GRACE_SECS", "99999"),
+        ] {
+            let mut m = map.clone();
+            m.insert(key.into(), bad.into());
+            let host = host_from(&m).unwrap().unwrap();
+            assert!(host.grok.is_none(), "{key}={bad}");
+            assert!(host.grok_skip.unwrap().contains(key), "{key}={bad}");
         }
     }
 }
