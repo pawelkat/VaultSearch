@@ -3660,6 +3660,8 @@ name = "vault-graph"
 version = "0.1.0"
 dependencies = [
  "oxigraph",
+ "serde_json",
+ "sha2",
  "thiserror",
  "uniffi",
 ]

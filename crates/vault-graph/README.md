@@ -6,8 +6,14 @@ vault's `Ontology/*.ttl`, callable from Kotlin through UniFFI. Not wired into va
 * One named graph per Turtle file (`urn:vault:file:<name>`), so every triple keeps its source file.
   Queries see all graphs as the default graph.
 * API: `VaultGraph.newInMemory()`, `openOnDisk(path)` (needs `--features rocksdb`), `loadDir`, `loadTurtle`,
-  `query(sparql)`, `definitionOf(iri)`, `usages(iri)`, `tripleCount()`, `synthesizeEvents(n)` (dated test data),
-  `processRssKb()`; free functions `graphBenchQueries()`, `graphBenchIris()`, `graphHasRocksdb()`.
+  `loadFile`, `loadNote` (markdown frontmatter, wikilinks, tags, folder class, typed dates),
+  `removeFile`, `snapshot` / `restore` (N-Quads plus a path/sha256 manifest),
+  `query(sparql)`, `queryLimited`, `definitionOf(iri)`, `usages(iri)`, `tripleCount()`,
+  `replaceTagSuggestions` (written only to `urn:vault:graph/suggested`, hidden from the default graph),
+  `synthesizeEvents(n)`, `processRssKb()`; free functions `graphBenchQueries()`, `graphBenchIris()`,
+  `graphHasRocksdb()`, `compileJsonQuery`, `chipSparql`, `noteSchemaCard`, `lexicalShortIds`,
+  `turtleSubjectChunks` (optional per-subject Turtle chunks; not used by the embedding index).
+* `Ontology/tags.ttl` stays in the vault (personal). The SHACL shape is `shapes/tags.shacl.ttl`.
 * Features: default = in-memory only (pure Rust, no C++ toolchain). `rocksdb` = also the on-disk store
   (builds RocksDB from C++ via `oxrocksdb-sys`; needs a libclang for bindgen).
 
