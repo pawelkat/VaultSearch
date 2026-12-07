@@ -332,7 +332,7 @@ Zenoh session.
   `GrokCli` on that session. The prompt is a temp file. Every run passes
   `--no-memory`, `--prompt-file`, and `--session-id`. It does not pass
   `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
-  `--permission-mode` stays `default` unless the request has `approved: true`
+  `--permission-mode` is `dontAsk` (never `default`, which asks) unless the request has `approved: true`
   and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`).
   An approved trusted run uses `--permission-mode dontAsk` and allow rules
   `Bash(git*)`, `Bash(cargo*)`, and `systemctl --user` on
@@ -342,7 +342,7 @@ Zenoh session.
   `VAULT_DOORBELL_GROK_ALLOW_RULES` adds extra `--allow` rules for that same
   approved trusted run, separated by `;`. Each rule is `Bash(...)`,
   `Edit(...)`, `Write(...)`, or `Read(...)`. `Bash(*)`, `Bash(sudo*)`, and
-  `Bash(rm*)` are rejected. Unapproved runs stay on `default` and
+  `Bash(rm*)` are rejected. Unapproved runs use `dontAsk` and
   `--max-turns` 1 and do not receive allow rules. `VAULT_DOORBELL_GROK_PERMISSION_MODE`
   is `restricted` (the default: `dontAsk` plus the allow list above) or
   `full`. With `full`, an approved run from a trusted sender gets
