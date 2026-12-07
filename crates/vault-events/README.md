@@ -362,7 +362,7 @@ Zenoh session.
   `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
   `--permission-mode` is `dontAsk` (never `default`, which asks) unless the request has `approved: true`
   and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default
-  `koder,grok-bot,ontek,embruster`).
+  `koder,grok-bot,ontek,embruster,coordek`).
   An approved trusted run uses `--permission-mode dontAsk` and allow rules
   `Bash(git*)`, `Bash(cargo*)`, and `systemctl --user` on
   `vault-events-agent`. `VAULT_DOORBELL_GROK_ALLOW_DIRS` adds `Edit` and
