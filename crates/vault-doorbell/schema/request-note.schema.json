@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/request-note.schema.json",
+  "title": "Vaultgram request note frontmatter (Agents/Requests/YYYY-MM/<id>.md)",
+  "description": "Request note written by the sender, the only writer of the file. Same keys as the doorbell request record, with the sender-side status. Note path pattern ^Agents/Requests/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$. Applies to the YAML frontmatter of the note, parsed to a JSON object (a YAML timestamp is its ISO-8601 string). Other keys are allowed. Omit unknown or inapplicable keys. No secrets.",
+  "type": "object",
+  "required": [
+    "id",
+    "from",
+    "to",
+    "mode",
+    "body",
+    "status"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "mode": {
+      "enum": [
+        "Now",
+        "At",
+        "WhenAvailable"
+      ]
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "onMiss": {
+      "enum": [
+        "Wait",
+        "Fail"
+      ]
+    },
+    "expires": {
+      "type": "string",
+      "pattern": "^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "description": "xsd:duration (for example PT48H). Wait limit for WhenAvailable, and for At + Wait: a registrar queue entry or a waiting Vaultgram request note."
+    },
+    "timeout": {
+      "type": "string",
+      "pattern": "^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "description": "xsd:duration (for example PT10M)."
+    },
+    "callback": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "approved": {
+      "type": "boolean",
+      "description": "Omit means not approved. GrokCli uses a higher turn budget only when this is true and from is on the worker's host-local trusted-sender list (not a request field)."
+    },
+    "maxTurns": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional cap on GrokCli turns (integer >= 1). The worker computes a budget of 1, or of its host-local approved budget only when approved is true and from is a trusted sender. maxTurns may only lower that budget; it is clamped and can never raise it. Omit to use the budget as-is."
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "to": {
+      "type": "string",
+      "pattern": "^(?!(any|all)(-|$))[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "One named worker id (for example towerx-qwen). Never a group address such as any-llm: plain file sync has no lock, so the first result note is the claim and only the named worker may write it."
+    },
+    "status": {
+      "enum": [
+        "Sent",
+        "Done",
+        "Offline",
+        "Timeout",
+        "Expired",
+        "Rejected",
+        "Error"
+      ],
+      "description": "Sender-side status. Starts at Sent, then Done or a non-processed reason. No Queued or Acked (registrar states), and never InProgress or Blocked (result-note states)."
+    },
+    "deliveredVia": {
+      "enum": [
+        "VaultNote",
+        "Both"
+      ],
+      "description": "Optional. VaultNote (the default for a file under Agents/Requests/) or Both (the sender also rang the doorbell with the same id). ZenohMessage is not a note."
+    },
+    "resultRef": {
+      "type": "string",
+      "pattern": "^Agents/Results/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$",
+      "description": "Optional. Path of the result note, set by the sender once it has seen the result. Only for status Done, or Error when a partial answer was written."
+    },
+    "requestRef": false
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "At"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "required": [
+          "at",
+          "onMiss"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "at"
+              ]
+            },
+            {
+              "required": [
+                "onMiss"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "Now"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "expires"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "At"
+          },
+          "onMiss": {
+            "const": "Fail"
+          }
+        },
+        "required": [
+          "mode",
+          "onMiss"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "expires"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "resultRef"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "enum": [
+              "Done",
+              "Error"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

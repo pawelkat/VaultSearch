@@ -15,10 +15,13 @@ mod bridge;
 mod config;
 mod context;
 mod deliver;
+mod diag;
 mod duration;
+mod grok_io;
 mod keys;
 mod llama;
 mod model;
+mod notes;
 mod plan;
 mod policy;
 mod result;
@@ -30,20 +33,29 @@ mod worker;
 
 pub use bridge::Handle as BridgeHandle;
 pub use config::{
-    config_path, load, load_bridge, load_llama, webhooks_path, BridgeSettings, Host, LlamaWorker,
-    Settings,
+    config_path, grok_diag_mode, load, load_bridge, load_llama, webhooks_path, BridgeSettings,
+    Host, LlamaWorker, Settings,
 };
+pub use diag::{redact_env_value, report as diag_report, DiagOptions};
 pub use llama::{
     load_allowlist, model_id_ok, parse_allowlist, parse_op, read_selected, render_model_env,
     LlamaOp, LlamaSwitch, ModelEntry, QuietHours, Selected,
 };
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
-pub use result::{NoteWriter, SharedWriter};
-pub use runner::{RunError, Runner};
-pub use validate::{validate_callback, validate_request, validate_worker};
-pub use worker::{list_workers, put_request, spawn, wait_callback, Handle, WorkerSight};
+pub use notes::{frontmatter, result_status, NoteJob, REQUESTS_DIR};
+pub use result::{owned_in_progress, walk_md, DirNoteWriter, NoteWriter, SharedWriter};
+pub use runner::{GrokExec, RunError, Runner};
+pub use validate::{
+    validate_callback, validate_request, validate_request_note, validate_result_note,
+    validate_worker,
+};
+pub use worker::{
+    list_workers, put_request, spawn, wait_callback, Handle, NoteTrigger, WorkerSight,
+    REQUEST_NOTES_KEY,
+};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use vault_common::session::BoxError;
 use zenoh::Session;
@@ -67,10 +79,12 @@ pub async fn start(
         tracing::warn!("grok doorbell worker not started: {reason}");
     }
     let mut handles = Vec::new();
-    let qwen_runner = Runner::QwenProxy {
-        base_url: host.qwen.proxy_url.clone(),
-    };
-    handles.push(spawn(session.clone(), host.qwen, qwen_runner, Arc::clone(&writer)).await?);
+    if let Some(qwen) = host.qwen {
+        let qwen_runner = Runner::QwenProxy {
+            base_url: qwen.proxy_url.clone(),
+        };
+        handles.push(spawn(session.clone(), qwen, qwen_runner, Arc::clone(&writer)).await?);
+    }
     if let Some(reason) = &host.llama_skip {
         tracing::warn!("llama doorbell worker not started: {reason}");
     }
@@ -82,6 +96,22 @@ pub async fn start(
         }
     }
     if let Some(grok) = host.grok {
+        if let Some(mode) = config::grok_diag_mode() {
+            // Same process, same environment as every grok job.
+            let opts = DiagOptions {
+                env: false,
+                net: true,
+                pong: mode == "pong",
+                // A hung startup pong must not hold the worker back for long.
+                pong_timeout: grok.settings.default_timeout.min(Duration::from_secs(120)),
+            };
+            // Before the worker starts scanning, so the diagnostics and a
+            // job never run grok at the same time. Jobs are also serialized
+            // by the runner itself.
+            for line in diag::report(opts).await {
+                tracing::info!(target: "doorbell_diag", "{line}");
+            }
+        }
         let runner = Runner::GrokCli {
             bin: grok.bin,
             workdir: grok.workdir,
@@ -90,11 +120,17 @@ pub async fn start(
             allow_dirs: grok.allow_dirs,
             allow_rules: grok.allow_rules,
             permission: grok.permission,
+            exec: grok.exec,
         };
         match spawn(session.clone(), grok.settings, runner, writer).await {
             Ok(handle) => handles.push(handle),
             Err(err) => tracing::warn!("grok doorbell worker not started: {err}"),
         }
+    }
+    if handles.is_empty() {
+        return Err(
+            "no doorbell worker could start (no Qwen worker; Grok worker not configured)".into(),
+        );
     }
     Ok(Some(handles))
 }

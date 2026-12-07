@@ -328,11 +328,39 @@ Zenoh session.
   terminal callbacks on `vault/callback/<bot>`. The request ingress key was
   chosen on TowerX and is **not yet in the vault ontology**; the worker,
   callback, and liveliness keys are. Template: `contrib/vault-doorbell.config.env.example`.
+- **Orphaned claims.** When a worker starts, each of its own `InProgress`
+  result notes that this process is not running (and that is older than 30 s)
+  is rewritten to `Error` with `reason: worker_restart`. While running, a
+  claim that outlives its deadline (the request's `timeout`, else the worker
+  default) plus 2 minutes is closed as `Error`, `reason: orphaned`. A note
+  whose `worker` is another id is never touched.
+- **Diagnostics.** `vault-events doorbell-diag [--env] [--no-net] [--pong]`
+  prints, from the calling process's own environment, what a grok job would
+  see: identity, session and tty, PATH, proxy and CA settings,
+  `/etc/resolv.conf`, `grok --version`, DNS, TCP and HTTPS reachability of
+  api.x.ai, and whether `~/.grok/auth.json` is readable (never its content).
+  `--env` adds the environment with secret-looking values redacted; `--pong`
+  runs one real job through the worker's own runner. Setting
+  `VAULT_DOORBELL_GROK_DIAG=1` (or `pong`) in `config.env` logs the same
+  report at worker start (`target: doorbell_diag`). It runs before the
+  worker starts scanning (the `pong` job is capped at 120 s), so it never
+  overlaps a job.
+- **Grok child handling.** One grok child runs at a time per worker
+  process (a process-wide lock held across a job and its refusal
+  follow-up). `RUST_LOG` is removed from grok's environment: at `info` grok
+  logs whole requests to stderr. stdout and stderr are read concurrently to
+  their end; only a bounded stderr tail is kept. grok runs with
+  `--output-format stream-json`: its `result` line says the run finished.
+  If grok has not exited `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS` (default
+  20) after that line, the run is finished with that answer and the
+  process group is killed. `VAULT_DOORBELL_GROK_OUTPUT=plain` goes back to
+  plain output, which has no finish signal and runs to the exit or the
+  deadline.
 - **Grok worker** (`VAULT_DOORBELL_GROK_ENABLE=1` in the same file): runner
   `GrokCli` on that session. The prompt is a temp file. Every run passes
   `--no-memory`, `--prompt-file`, and `--session-id`. It does not pass
   `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
-  `--permission-mode` stays `default` unless the request has `approved: true`
+  `--permission-mode` is `dontAsk` (never `default`, which asks) unless the request has `approved: true`
   and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default `koder`).
   An approved trusted run uses `--permission-mode dontAsk` and allow rules
   `Bash(git*)`, `Bash(cargo*)`, and `systemctl --user` on
@@ -342,7 +370,7 @@ Zenoh session.
   `VAULT_DOORBELL_GROK_ALLOW_RULES` adds extra `--allow` rules for that same
   approved trusted run, separated by `;`. Each rule is `Bash(...)`,
   `Edit(...)`, `Write(...)`, or `Read(...)`. `Bash(*)`, `Bash(sudo*)`, and
-  `Bash(rm*)` are rejected. Unapproved runs stay on `default` and
+  `Bash(rm*)` are rejected. Unapproved runs use `dontAsk` and
   `--max-turns` 1 and do not receive allow rules. `VAULT_DOORBELL_GROK_PERMISSION_MODE`
   is `restricted` (the default: `dontAsk` plus the allow list above) or
   `full`. With `full`, an approved run from a trusted sender gets
@@ -408,6 +436,27 @@ Zenoh session.
   `vault-events llama switch <id>` run the same code without Zenoh (no
   sender check; allowlist, quiet hours, a `flock` shared with the worker,
   and rollback still apply).
+- **Vaultgram request notes** (on by default for every worker above;
+  `VAULT_DOORBELL_NOTES=0` turns it off, `VAULT_DOORBELL_NOTE_SCAN_SECS`
+  sets the period, default 180, 30..3600). Each worker scans
+  `Agents/Requests/**/*.md` on start (after the first hub catch-up, or after
+  90 s without one), after every catch-up, every period, and about 2 s and
+  15 s after a sample on `vault/notes/Agents/Requests/**`. An open request
+  is a note with `to:` equal to the worker id, `status: Sent`, and no
+  `Agents/Results/YYYY-MM/<id>.md`. The worker claims it by creating that
+  result note with `status: InProgress` (through the same named-writer
+  claim path as `vault-events write --as <worker>`, never replacing an
+  existing file), runs it exactly like a Zenoh request (same runner,
+  approval and trusted-sender rules, one job at a time, `timeout`), then
+  rewrites only its own InProgress note to `Done`, `Blocked` or `Error` with
+  `worker`, `requestRef` and, when useful, `reason`. It never edits the
+  request note. `WhenAvailable` notes past `ts + expires` and `Now` notes
+  past `ts + timeout` are left for the sender to mark. A request id that
+  already came over `vault/request/<worker>` runs once; if that run left no
+  result note (for example `Rejected`), the note is closed as `Blocked`.
+  A note addressed to the worker that fails `request-note.schema.json` is
+  claimed with `Error`. Group targets (`any-*`, `all-*`) stay Zenoh-only.
+  Spec: vault `Notes/Vaultgram.md`; schemas from vault-ontology 77eacfa.
 - **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
   for the box hub (the agent will also try to start it). A file lock on
   `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.

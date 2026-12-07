@@ -8,12 +8,16 @@
 //! dontAsk` and a fixed allow list ([`GrokPermission::Restricted`], the
 //! default), or `--permission-mode bypassPermissions` and no allow list
 //! ([`GrokPermission::Full`], set by `VAULT_DOORBELL_GROK_PERMISSION_MODE`).
-//! Any other run stays on `default`. A restricted run that hits a refusal
+//! Any other run uses `dontAsk` with no allow list: tools that need a
+//! prompt are denied, never asked. grok is also started in its own
+//! session with stdin on /dev/null, so it has no terminal to wait on.
+//! A restricted run that hits a refusal
 //! is resumed once with `--resume` of that session and a fixed prompt, so
 //! it can record the refusal (for example, mark its task note blocked).
 //! Stderr that says a headless run cannot ask for approval is
 //! `permission cancelled`, not success. A deadline kills that child
-//! and returns [`RunError::Failed`] with reason `timeout`.
+//! and its process group, and returns reason `timeout` (with whatever
+//! stdout it had printed, as a [`RunError::Partial`]).
 
 use std::future::Future;
 use std::path::Path;
@@ -25,6 +29,8 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Child;
+
+use crate::grok_io::{StderrTail, StreamOut, HEADLESS_REFUSAL};
 
 pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>;
 
@@ -42,6 +48,27 @@ pub struct TurnContext<'a> {
     pub from: &'a str,
     /// Optional request `maxTurns`. `None` means use the budget.
     pub max_turns: Option<u32>,
+}
+
+/// How a grok child's output is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrokExec {
+    /// `--output-format stream-json` (default). Its `result` line is a
+    /// reliable "this run finished" signal. `false` is `plain`, which has
+    /// no early finish.
+    pub stream_json: bool,
+    /// After the `result` line, how long grok may take to exit on its
+    /// own before the run is finished and its process group is killed.
+    pub finish_grace: Duration,
+}
+
+impl Default for GrokExec {
+    fn default() -> Self {
+        GrokExec {
+            stream_json: true,
+            finish_grace: Duration::from_secs(20),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -66,6 +93,7 @@ pub enum Runner {
         allow_rules: Vec<String>,
         /// What an approved trusted run may do.
         permission: GrokPermission,
+        exec: GrokExec,
     },
     /// List or switch the one llama-server model. See [`crate::llama`].
     LlamaSwitch(Arc<crate::llama::LlamaSwitch>),
@@ -73,7 +101,7 @@ pub enum Runner {
 }
 
 /// Permission policy for approved runs from trusted senders. Unapproved
-/// or untrusted runs always stay on `--permission-mode default` with
+/// or untrusted runs always use `--permission-mode dontAsk` with
 /// `--max-turns 1`, whatever this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GrokPermission {
@@ -147,6 +175,7 @@ impl Runner {
                 allow_dirs,
                 allow_rules,
                 permission,
+                exec,
             } => {
                 let scoped = turns.approved == Some(true)
                     && trusted_senders.iter().any(|sender| sender == turns.from);
@@ -169,6 +198,7 @@ impl Runner {
                         rules: allow_rules,
                         permission: *permission,
                     },
+                    *exec,
                 )
                 .await
             }
@@ -283,6 +313,7 @@ async fn qwen_proxy(base_url: &str, body: &str) -> Result<String, RunError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn grok_cli(
     bin: &str,
     workdir: &str,
@@ -291,6 +322,7 @@ async fn grok_cli(
     timeout: Duration,
     scoped: bool,
     allow: GrokAllow<'_>,
+    exec: GrokExec,
 ) -> Ended {
     let dir = Path::new(workdir);
     if !dir.is_dir() {
@@ -299,6 +331,10 @@ async fn grok_cli(
             grok_session: None,
         };
     }
+    // One grok child at a time in this process: the job, a resume and the
+    // startup diagnostics never overlap, so they cannot contend on ~/.grok.
+    // The deadline starts after the lock is held.
+    let _one_at_a_time = lock_grok().await;
     let session_id = match new_session_id() {
         Ok(id) => id,
         Err(err) => {
@@ -330,6 +366,7 @@ async fn grok_cli(
         allow,
         session_id: &session_id,
         resume: false,
+        exec,
     })
     .await;
     let _ = std::fs::remove_file(&path);
@@ -362,6 +399,7 @@ async fn grok_cli(
         allow,
         session_id: &session_id,
         resume: true,
+        exec,
     })
     .await;
     let _ = std::fs::remove_file(&path2);
@@ -441,6 +479,7 @@ fn new_session_id() -> Result<String, RunError> {
 
 /// Argv after the grok binary. The prompt file path is included. The
 /// prompt body is not.
+#[allow(clippy::too_many_arguments)]
 fn grok_argv(
     workdir: &Path,
     prompt: &Path,
@@ -449,16 +488,19 @@ fn grok_argv(
     scoped: bool,
     allow: GrokAllow<'_>,
     resume: bool,
+    stream_json: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "--cwd".into(),
         workdir.display().to_string(),
         "--output-format".into(),
-        "plain".into(),
+        if stream_json { "stream-json" } else { "plain" }.into(),
         "--no-alt-screen".into(),
         "--permission-mode".into(),
         match (scoped, allow.permission) {
-            (false, _) => "default",
+            // `dontAsk` denies what would need a prompt. `default` asks,
+            // and a run with no one to answer must never wait on that.
+            (false, _) => "dontAsk",
             (true, GrokPermission::Restricted) => "dontAsk",
             (true, GrokPermission::Full) => "bypassPermissions",
         }
@@ -521,6 +563,23 @@ struct GrokChild<'a> {
     session_id: &'a str,
     /// Second call after a refusal. Uses `--resume` instead of `--session-id`.
     resume: bool,
+    exec: GrokExec,
+}
+
+/// Held for the whole of one grok job (all of its children).
+static GROK_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn lock_grok() -> tokio::sync::MutexGuard<'static, ()> {
+    if let Ok(guard) = GROK_RUN.try_lock() {
+        return guard;
+    }
+    let waited = std::time::Instant::now();
+    let guard = GROK_RUN.lock().await;
+    tracing::info!(
+        waited_ms = waited.elapsed().as_millis() as u64,
+        "grok: waited for another grok run in this process to end"
+    );
+    guard
 }
 
 /// Also returns grok's refusal line when a tool call was refused.
@@ -541,19 +600,33 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         allow,
         session_id,
         resume,
+        exec,
     } = child_spec;
     let args = grok_argv(
-        workdir, prompt, max_turns, session_id, scoped, allow, resume,
+        workdir,
+        prompt,
+        max_turns,
+        session_id,
+        scoped,
+        allow,
+        resume,
+        exec.stream_json,
     );
-    let mut child = match tokio::process::Command::new(bin)
+    let mut command = tokio::process::Command::new(bin);
+    command
         .current_dir(workdir)
         .args(&args)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        // The worker's own log level (RUST_LOG=info) must not reach grok:
+        // at info grok logs whole requests to stderr, megabytes of it.
+        .env_remove("RUST_LOG")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    detach_from_terminal(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
             return Ended {
@@ -562,112 +635,124 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
             };
         }
     };
+    let sid = || Some(session_id.to_string());
     let mut stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
             kill_child(&mut child).await;
             return Ended {
                 result: Err(RunError::Failed("could not read grok output")),
-                grok_session: Some(session_id.to_string()),
+                grok_session: sid(),
             };
         }
     };
+    // stderr is read to its end, concurrently with stdout, whatever its
+    // size. Only a bounded tail is kept.
     let mut stderr = child.stderr.take();
+    let err_shared: Arc<std::sync::Mutex<StderrTail>> =
+        Arc::new(std::sync::Mutex::new(StderrTail::default()));
+    let err_sink = Arc::clone(&err_shared);
     let drain = tokio::spawn(async move {
-        let mut collected = Vec::new();
         if let Some(err) = stderr.as_mut() {
-            let mut sink = [0u8; 4096];
+            let mut sink = [0u8; 8192];
             loop {
-                let n = AsyncReadExt::read(err, &mut sink).await.unwrap_or(0);
-                if n == 0 || collected.len() >= 65_536 {
-                    break;
+                match AsyncReadExt::read(err, &mut sink).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => err_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .feed(&sink[..n]),
                 }
-                let room = 65_536 - collected.len();
-                let take = n.min(room);
-                collected.extend_from_slice(&sink[..take]);
             }
         }
-        collected
     });
-    let mut buf = Vec::new();
+    let mut out = StreamOut::new(exec.stream_json);
     let mut tmp = [0u8; 8192];
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
-    loop {
+    // Set once grok has written its `result` line.
+    let mut finish_at: Option<tokio::time::Instant> = None;
+    let mut stdout_open = true;
+    let status = loop {
         tokio::select! {
             () = &mut deadline => {
                 drain.abort();
                 kill_child(&mut child).await;
-                return Ended {
-                    result: Err(RunError::Failed("timeout")),
-                    grok_session: Some(session_id.to_string()),
-                };
+                return timed_out(&out.text(), &err_shared, session_id);
             }
-            read = stdout.read(&mut tmp) => {
-                let n = match read {
-                    Ok(n) => n,
+            () = async {
+                match finish_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // grok said the run is finished and did not exit in the
+                // grace period. Take its answer and end the process group.
+                let success = out.result.as_ref().is_some_and(|r| r.success);
+                tracing::warn!(
+                    session = session_id,
+                    grace_ms = exec.finish_grace.as_millis() as u64,
+                    "grok wrote its result line and did not exit; finishing the run"
+                );
+                drain.abort();
+                kill_child(&mut child).await;
+                let mut tail = err_shared.lock().unwrap_or_else(|e| e.into_inner());
+                *refusal = tail.refusal();
+                let decision = tail.decision_text();
+                drop(tail);
+                return finish_grok(success, out.text(), &decision, session_id);
+            }
+            read = stdout.read(&mut tmp), if stdout_open => {
+                match read {
+                    Ok(0) => {
+                        stdout_open = false;
+                        out.finish();
+                    }
+                    Ok(n) => {
+                        let just_finished = out.feed(&tmp[..n]);
+                        if out.too_large {
+                            drain.abort();
+                            kill_child(&mut child).await;
+                            return Ended {
+                                result: Err(RunError::Failed("grok output is too large")),
+                                grok_session: sid(),
+                            };
+                        }
+                        if just_finished {
+                            finish_at = Some(tokio::time::Instant::now() + exec.finish_grace);
+                        }
+                    }
                     Err(_) => {
                         drain.abort();
                         kill_child(&mut child).await;
                         return Ended {
                             result: Err(RunError::Failed("could not read grok output")),
-                            grok_session: Some(session_id.to_string()),
+                            grok_session: sid(),
                         };
                     }
-                };
-                if n == 0 {
-                    break;
                 }
-                if buf.len() + n > 1_048_576 {
-                    drain.abort();
-                    kill_child(&mut child).await;
-                    return Ended {
-                        result: Err(RunError::Failed("grok output is too large")),
-                        grok_session: Some(session_id.to_string()),
-                    };
-                }
-                buf.extend_from_slice(&tmp[..n]);
             }
-        }
-    }
-    let status = tokio::select! {
-        () = &mut deadline => {
-            drain.abort();
-            kill_child(&mut child).await;
-            return Ended {
-                result: Err(RunError::Failed("timeout")),
-                grok_session: Some(session_id.to_string()),
-            };
-        }
-        status = child.wait() => {
-            match status {
-                Ok(status) => status,
-                Err(_) => {
-                    drain.abort();
-                    return Ended {
-                        result: Err(RunError::Failed("could not wait for grok")),
-                        grok_session: Some(session_id.to_string()),
-                    };
+            status = child.wait(), if !stdout_open => {
+                match status {
+                    Ok(status) => break status,
+                    Err(_) => {
+                        drain.abort();
+                        return Ended {
+                            result: Err(RunError::Failed("could not wait for grok")),
+                            grok_session: sid(),
+                        };
+                    }
                 }
             }
         }
     };
-    let err_bytes = drain.await.unwrap_or_default();
-    let text = String::from_utf8_lossy(&buf).trim().to_string();
-    let stderr = String::from_utf8_lossy(&err_bytes);
-    *refusal = refusal_line(&stderr);
-    finish_grok(status.success(), text, &stderr, session_id)
+    let _ = drain.await;
+    let mut tail = err_shared.lock().unwrap_or_else(|e| e.into_inner());
+    *refusal = tail.refusal();
+    let decision = tail.decision_text();
+    drop(tail);
+    finish_grok(status.success(), out.text(), &decision, session_id)
 }
-
-/// The stderr line grok prints when a headless run refused a tool call.
-fn refusal_line(stderr: &str) -> Option<String> {
-    stderr
-        .lines()
-        .find(|line| line.contains(HEADLESS_REFUSAL))
-        .map(|line| line.trim().to_string())
-}
-
-const HEADLESS_REFUSAL: &str = "headless run cannot ask for approval";
 
 fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> Ended {
     let grok_session = Some(session_id.to_string());
@@ -704,7 +789,71 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
 }
 
 /// SIGKILL the child and wait so it is not left running or as a zombie.
+/// Own session: no controlling terminal, so grok cannot open /dev/tty to
+/// ask anything, and the whole process group can be killed on a timeout.
+#[cfg(unix)]
+pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
+    // SAFETY: `setsid` is async-signal-safe and runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach_from_terminal(_command: &mut tokio::process::Command) {}
+
+/// A deadline hit. The log keeps grok's stderr tail (local only). The
+/// callback gets the reason `timeout`, plus whatever answer text grok had.
+fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
+    let (tail, total) = {
+        let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
+        (t.tail_text(), t.total)
+    };
+    let tail: String = tail
+        .trim()
+        .chars()
+        .rev()
+        .take(400)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tracing::warn!(
+        session = session_id,
+        stdout_bytes = text.len(),
+        stderr_bytes = total,
+        stderr_tail = %tail,
+        "grok hit the deadline and was killed"
+    );
+    let text = text.trim().to_string();
+    let result = if text.is_empty() {
+        Err(RunError::Failed("timeout"))
+    } else {
+        Err(RunError::Partial {
+            reason: "timeout",
+            text,
+        })
+    };
+    Ended {
+        result,
+        grok_session: Some(session_id.to_string()),
+    }
+}
+
 async fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // The child is a session leader, so its pid is the group id.
+        // SAFETY: plain syscall on a pid we spawned.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
@@ -795,7 +944,7 @@ mod tests {
             dir.path(),
             "fake-grok",
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprev=\nfile=\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--prompt-file\" ]; then file=$a; fi\n  prev=$a\ndone\nprintf '%s' \" $* \" | grep -q ' --permission-mode default ' || exit 2\nprintf '%s' \" $* \" | grep -q ' --always-approve ' && exit 3\nprintf '%s' \" $* \" | grep -q ' bypassPermissions ' && exit 4\ncat \"$file\"\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprev=\nfile=\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--prompt-file\" ]; then file=$a; fi\n  prev=$a\ndone\nprintf '%s' \" $* \" | grep -q ' --permission-mode dontAsk ' || exit 2\nprintf '%s' \" $* \" | grep -q ' --always-approve ' && exit 3\nprintf '%s' \" $* \" | grep -q ' bypassPermissions ' && exit 4\ncat \"$file\"\nexit 0\n",
                 log.display()
             ),
         );
@@ -809,6 +958,7 @@ mod tests {
             allow_dirs: Vec::new(),
             allow_rules: vec!["Bash(timedatectl*)".into()],
             permission: GrokPermission::Restricted,
+            exec: GrokExec::default(),
         };
         let ended = runner
             .run_job(
@@ -824,7 +974,7 @@ mod tests {
         assert_eq!(ended.result.unwrap(), "Who is Simon?");
         let session = ended.grok_session.expect("session id");
         let args = std::fs::read_to_string(&log).unwrap();
-        assert!(args.contains("--permission-mode\ndefault\n"), "{args}");
+        assert!(args.contains("--permission-mode\ndontAsk\n"), "{args}");
         assert!(args.contains("--max-turns\n1\n"), "{args}");
         assert!(args.contains("--no-memory\n"), "{args}");
         assert!(args.contains("--prompt-file\n"), "{args}");
@@ -880,6 +1030,7 @@ mod tests {
                 "Read(/home/pawel/models/**)".into(),
             ],
             permission: GrokPermission::Restricted,
+            exec: GrokExec::default(),
         };
         let ended = runner
             .run_job(
@@ -956,6 +1107,7 @@ mod tests {
                 rules: &[],
                 permission: GrokPermission::Restricted,
             },
+            GrokExec::default(),
         )
         .await;
         assert_eq!(
@@ -990,6 +1142,7 @@ mod tests {
                 rules: &[],
                 permission: GrokPermission::Restricted,
             },
+            GrokExec::default(),
         )
         .await
         .result
@@ -1014,6 +1167,7 @@ mod tests {
                 rules: &[],
                 permission: GrokPermission::Restricted,
             },
+            GrokExec::default(),
         )
         .await
         .result
@@ -1031,6 +1185,7 @@ mod tests {
                 rules: &[],
                 permission: GrokPermission::Restricted,
             },
+            GrokExec::default(),
         )
         .await
         .result
@@ -1048,6 +1203,7 @@ mod tests {
                 rules: &[],
                 permission: GrokPermission::Restricted,
             },
+            GrokExec::default(),
         )
         .await
         .result
@@ -1077,6 +1233,7 @@ mod tests {
             allow_dirs: Vec::new(),
             allow_rules: Vec::new(),
             permission: GrokPermission::Restricted,
+            exec: GrokExec::default(),
         };
         let err = runner
             .run("ping", Duration::from_millis(500))
@@ -1117,6 +1274,7 @@ mod tests {
             allow_dirs: vec!["/home/pawel/Obsidian/Vault".into()],
             allow_rules: vec!["Bash(timedatectl*)".into()],
             permission,
+            exec: GrokExec::default(),
         }
     }
 
@@ -1127,6 +1285,136 @@ mod tests {
             .filter(|c| !c.is_empty())
             .map(str::to_string)
             .collect()
+    }
+
+    fn restricted_runner(bin: &Path, work: &Path) -> Runner {
+        Runner::GrokCli {
+            bin: bin.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 30,
+            trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
+            exec: GrokExec::default(),
+        }
+    }
+
+    /// A one-turn, unapproved job can never sit on a prompt: its own
+    /// session (no /dev/tty), stdin at EOF, `dontAsk`, and no allow rules.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unapproved_run_has_no_terminal_and_never_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let log = dir.path().join("env.txt");
+        let bin = script(
+            dir.path(),
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\n\
+                 sid=$(awk '{{print $6}}' /proc/self/stat)\n\
+                 if read -r line; then echo \"stdin had data\"; exit 5; fi\n\
+                 {{ echo \"leader=$([ \"$sid\" = \"$$\" ] && echo yes || echo no)\"; echo \"term=$TERM\"; printf '%s\\n' \"$@\"; }} > '{}'\n\
+                 echo pong\n",
+                log.display()
+            ),
+        );
+        let ended = restricted_runner(&bin, &work)
+            .run_job(
+                "say pong",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(false),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        assert_eq!(ended.result.unwrap(), "pong");
+        let seen = std::fs::read_to_string(&log).unwrap();
+        assert!(seen.contains("leader=yes"), "{seen}");
+        assert!(seen.contains("term=dumb"), "{seen}");
+        assert!(seen.contains("--permission-mode\ndontAsk\n"), "{seen}");
+        assert!(seen.contains("--max-turns\n1\n"), "{seen}");
+        assert!(!seen.contains("--allow\n"), "{seen}");
+        assert!(!seen.contains("bypassPermissions"), "{seen}");
+        assert!(!seen.contains("--always-approve"), "{seen}");
+    }
+
+    /// A grok that prints, then hangs (and leaves a child holding the
+    /// pipes) is killed with its whole group at the deadline. Whatever it
+    /// printed comes back with reason `timeout`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_the_group_and_keeps_the_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let bin = script(
+            dir.path(),
+            "fake-grok",
+            &format!(
+                "#!/bin/sh\necho 'half an answer'\nsleep 60 &\necho $! > '{}'\nwait\n",
+                pidfile.display()
+            ),
+        );
+        let started = std::time::Instant::now();
+        let ended = restricted_runner(&bin, &work)
+            .run_job(
+                "hang",
+                Duration::from_secs(2),
+                TurnContext {
+                    approved: None,
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "timeout",
+                text: "half an answer".into()
+            }
+        );
+        assert!(ended.grok_session.is_some());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The grandchild is gone (or a zombie awaiting reaping by init).
+        std::thread::sleep(Duration::from_millis(300));
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            state.is_empty() || state.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')),
+            "grandchild survived: {state}"
+        );
+    }
+
+    /// With nothing printed, a timeout stays a plain `timeout` failure.
+    #[tokio::test]
+    async fn timeout_with_no_output_is_a_plain_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(dir.path(), "fake-grok", "#!/bin/sh\nexec sleep 60\n");
+        let ended = restricted_runner(&bin, &work)
+            .run_job(
+                "hang",
+                Duration::from_secs(1),
+                TurnContext {
+                    approved: None,
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        assert_eq!(ended.result.unwrap_err(), RunError::Failed("timeout"));
     }
 
     #[tokio::test]
@@ -1174,7 +1462,7 @@ mod tests {
         assert!(!full.contains("--allow\n"), "{full}");
         assert!(!full.contains("dontAsk"), "{full}");
         for other in &calls[1..] {
-            assert!(other.contains("--permission-mode\ndefault\n"), "{other}");
+            assert!(other.contains("--permission-mode\ndontAsk\n"), "{other}");
             assert!(other.contains("--max-turns\n1\n"), "{other}");
             assert!(!other.contains("--allow\n"), "{other}");
             assert!(!other.contains("bypassPermissions"), "{other}");
@@ -1285,5 +1573,276 @@ mod tests {
         assert_eq!(GrokPermission::parse("Full"), None);
         assert_eq!(GrokPermission::parse("bypass"), None);
         assert_eq!(GrokPermission::default(), GrokPermission::Restricted);
+    }
+
+    fn run_ctx() -> TurnContext<'static> {
+        TurnContext {
+            approved: None,
+            from: "koder",
+            max_turns: None,
+        }
+    }
+
+    fn exec_runner(bin: &Path, work: &Path, exec: GrokExec) -> Runner {
+        let Runner::GrokCli {
+            bin,
+            workdir,
+            max_turns_approved,
+            trusted_senders,
+            allow_dirs,
+            allow_rules,
+            permission,
+            ..
+        } = restricted_runner(bin, work)
+        else {
+            unreachable!()
+        };
+        Runner::GrokCli {
+            bin,
+            workdir,
+            max_turns_approved,
+            trusted_senders,
+            allow_dirs,
+            allow_rules,
+            permission,
+            exec,
+        }
+    }
+
+    fn plain() -> GrokExec {
+        GrokExec {
+            stream_json: false,
+            finish_grace: Duration::from_secs(20),
+        }
+    }
+
+    /// A child that writes far more than 64 KiB to stderr (grok does at
+    /// RUST_LOG=info) must be able to finish and answer. The old drain
+    /// stopped at 64 KiB and dropped the pipe, so the child's next write
+    /// failed with EPIPE/SIGPIPE.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stderr_larger_than_the_pipe_buffer_does_not_hang_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "noisy",
+            "#!/bin/sh\nhead -c 600000 /dev/zero | tr '\\0' x >&2\necho >&2\nhead -c 300000 /dev/zero | tr '\\0' y\necho\nhead -c 300000 /dev/zero | tr '\\0' z >&2\necho pong\n",
+        );
+        let started = std::time::Instant::now();
+        let ended = exec_runner(&bin, &work, plain())
+            .run_job("ping", Duration::from_secs(20), run_ctx())
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "child blocked on a full pipe"
+        );
+        let text = ended.result.expect("answer");
+        assert!(text.ends_with("pong"), "{}", &text[text.len() - 20..]);
+    }
+
+    /// Same, in stream-json mode, with a refusal line buried after 500 KB.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn refusal_after_a_lot_of_stderr_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "noisy-refusal",
+            "#!/bin/sh\nhead -c 500000 /dev/zero | tr '\\0' x >&2\necho >&2\necho 'permission required: Execute ls was not run, as a headless run cannot ask for approval' >&2\necho 'half'\n",
+        );
+        let ended = restricted_runner(&bin, &work)
+            .run_job("ping", Duration::from_secs(20), run_ctx())
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "permission cancelled",
+                text: "half".into()
+            }
+        );
+    }
+
+    const PONG_STREAM: &str = concat!(
+        "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\n",
+        "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}'\n",
+    );
+
+    /// grok wrote its `result` line and then did not exit (the S24 case):
+    /// the run finishes after the grace and the process group is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn result_line_without_exit_finishes_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let bin = script(
+            dir.path(),
+            "lingering",
+            &format!(
+                "#!/bin/sh\n{PONG_STREAM}echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"pong\"}}'\nsleep 60 &\necho $! > '{}'\nwait\n",
+                pidfile.display()
+            ),
+        );
+        let exec = GrokExec {
+            stream_json: true,
+            finish_grace: Duration::from_secs(1),
+        };
+        let started = std::time::Instant::now();
+        let ended = exec_runner(&bin, &work, exec)
+            .run_job("ping", Duration::from_secs(30), run_ctx())
+            .await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(ended.result.unwrap(), "pong");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            state.is_empty() || state.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')),
+            "child survived: {state}"
+        );
+    }
+
+    /// Plain mode has no finish signal: a lingering child runs to the
+    /// deadline and its text comes back as a partial `timeout`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn plain_output_never_finishes_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "lingering-plain",
+            "#!/bin/sh\necho pong\nsleep 60 &\nwait\n",
+        );
+        let exec = GrokExec {
+            stream_json: false,
+            finish_grace: Duration::from_secs(1),
+        };
+        let ended = exec_runner(&bin, &work, exec)
+            .run_job("ping", Duration::from_secs(3), run_ctx())
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "timeout",
+                text: "pong".into()
+            }
+        );
+    }
+
+    /// A stream that ends without a `result` line but exits 0 still gives
+    /// the assistant text. A stream that stops mid-way and times out keeps it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stream_without_a_result_line_keeps_the_assistant_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "no-result",
+            &format!("#!/bin/sh\n{PONG_STREAM}"),
+        );
+        let ended = restricted_runner(&bin, &work)
+            .run_job("ping", Duration::from_secs(10), run_ctx())
+            .await;
+        assert_eq!(ended.result.unwrap(), "pong");
+        let hang = script(
+            dir.path(),
+            "hang-mid",
+            &format!("#!/bin/sh\n{PONG_STREAM}sleep 60 &\nwait\n"),
+        );
+        let ended = restricted_runner(&hang, &work)
+            .run_job("ping", Duration::from_secs(2), run_ctx())
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Partial {
+                reason: "timeout",
+                text: "pong".into()
+            }
+        );
+    }
+
+    /// A failed `result` line ends the run as an error, not as an answer.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_result_line_is_not_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "failed",
+            "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"\"}'\nexit 1\n",
+        );
+        let ended = restricted_runner(&bin, &work)
+            .run_job("ping", Duration::from_secs(10), run_ctx())
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Failed("grok exited with an error")
+        );
+    }
+
+    /// Never two grok children at once in this process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn grok_runs_never_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let log = dir.path().join("order.log");
+        let bin = script(
+            dir.path(),
+            "slow",
+            &format!(
+                "#!/bin/sh\necho start >> '{log}'\nsleep 0.4\necho end >> '{log}'\necho pong\n",
+                log = log.display()
+            ),
+        );
+        let runner = restricted_runner(&bin, &work);
+        let (a, b, c) = tokio::join!(
+            runner.run_job("a", Duration::from_secs(20), run_ctx()),
+            runner.run_job("b", Duration::from_secs(20), run_ctx()),
+            runner.run_job("c", Duration::from_secs(20), run_ctx()),
+        );
+        for ended in [a, b, c] {
+            assert_eq!(ended.result.unwrap(), "pong");
+        }
+        let order = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(order, "start\nend\nstart\nend\nstart\nend\n");
+    }
+
+    /// The worker's RUST_LOG=info must not reach grok.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rust_log_is_not_passed_to_grok() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let bin = script(
+            dir.path(),
+            "env-probe",
+            "#!/bin/sh\necho \"RUST_LOG=${RUST_LOG-unset}\"\n",
+        );
+        std::env::set_var("RUST_LOG", "info");
+        let ended = restricted_runner(&bin, &work)
+            .run_job("ping", Duration::from_secs(10), run_ctx())
+            .await;
+        assert_eq!(ended.result.unwrap(), "RUST_LOG=unset");
     }
 }

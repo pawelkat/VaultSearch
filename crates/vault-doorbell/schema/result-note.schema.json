@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/result-note.schema.json",
+  "title": "Vaultgram result note frontmatter (Agents/Results/YYYY-MM/<id>.md)",
+  "description": "Result note written by the named worker, the only writer of the file, never overwritten by another claim. body is the request text; the markdown body of the note is the answer. Note path pattern ^Agents/Results/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$. Applies to the YAML frontmatter of the note, parsed to a JSON object (a YAML timestamp is its ISO-8601 string). Other keys are allowed. Omit unknown or inapplicable keys. No secrets.",
+  "type": "object",
+  "required": [
+    "id",
+    "from",
+    "to",
+    "status",
+    "ts",
+    "body"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "to": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "The addressed worker id. A legacy Zenoh-only request may have named a group address here; a Vaultgram request names one worker."
+    },
+    "worker": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "The worker id that wrote the note (usually equal to to)."
+    },
+    "status": {
+      "enum": [
+        "InProgress",
+        "Done",
+        "Blocked",
+        "Error"
+      ],
+      "description": "InProgress (claimed, working), then Done, Blocked or Error. The existence of the file is the claim."
+    },
+    "requestRef": {
+      "type": "string",
+      "pattern": "^Agents/Requests/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$",
+      "description": "Optional. Path of the request note (Agents/Requests/YYYY-MM/<id>.md); the file name is this note's id (checked by SHACL, not by this schema)."
+    }
+  }
+}

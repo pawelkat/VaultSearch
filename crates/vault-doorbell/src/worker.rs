@@ -4,9 +4,12 @@
 //! by a queryable on that key). Requests arrive on `vault/request/<id>`.
 //! Terminal callbacks go to `vault/callback/<bot>`. One job runs at a time.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -19,9 +22,10 @@ use crate::keys::{callback_key, is_slug, request_key, safe_file_stem, worker_key
 use crate::model::{
     callback_document, now_rfc3339, parse_request, worker_snapshot, LooseRequest, Mode, Request,
 };
+use crate::notes::{self, BadNote, Found, NoteJob};
 use crate::plan::{plan_for, Plan};
 use crate::policy::runner_allowed;
-use crate::result::{render_note, result_rel, SharedWriter};
+use crate::result::{render_note, render_note_with, result_rel, NoteExtra, SharedWriter};
 use crate::runner::{Ended, RunError, Runner, TurnContext};
 use crate::validate::{validate_callback, validate_request, validate_worker};
 use vault_common::session::BoxError;
@@ -31,6 +35,42 @@ struct Live {
     /// `Idle` or `Busy`. Quiet hours are not configured on this worker.
     status: Mutex<String>,
     writer: SharedWriter,
+    /// Request-note ids queued or running, so a rescan does not queue twice.
+    queued: Mutex<HashSet<String>>,
+}
+
+/// Zenoh key of Vaultgram request notes (a new or changed note rings here).
+pub const REQUEST_NOTES_KEY: &str = "vault/notes/Agents/Requests/**";
+/// Without a hub catch-up, the note scan starts after this long anyway
+/// (for example when the vault arrives by rclone, not Zenoh).
+const READY_FALLBACK: Duration = Duration::from_secs(90);
+/// After a request-note sample: scan once the agent has had time to write
+/// the file, and once more a little later.
+const SAMPLE_SETTLE: Duration = Duration::from_secs(2);
+const SAMPLE_AGAIN: Duration = Duration::from_secs(15);
+
+/// Wakes the Vaultgram note scan. The agent calls [`NoteTrigger::caught_up`]
+/// after each hub catch-up; until the first one the worker does not claim
+/// (it must not write a result note from a stale tree).
+#[derive(Default)]
+pub struct NoteTrigger {
+    notify: tokio::sync::Notify,
+    ready: AtomicBool,
+}
+
+impl NoteTrigger {
+    pub fn caught_up(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    pub fn kick(&self) {
+        self.notify.notify_one();
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
 }
 
 /// Keeps the liveliness token and the tasks alive. Dropping it takes the
@@ -38,6 +78,24 @@ struct Live {
 pub struct Handle {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _token: zenoh::liveliness::LivelinessToken,
+    notes: Arc<NoteTrigger>,
+}
+
+impl Handle {
+    /// Hub catch-up finished: the vault tree is current, scan now.
+    pub fn caught_up(&self) {
+        self.notes.caught_up();
+    }
+
+    /// The trigger, for a caller that outlives this borrow.
+    pub fn note_trigger(&self) -> Arc<NoteTrigger> {
+        Arc::clone(&self.notes)
+    }
+}
+
+enum Job {
+    Zenoh(Vec<u8>),
+    Note(Box<Found>),
 }
 
 impl Drop for Handle {
@@ -58,6 +116,7 @@ pub async fn spawn(
         settings,
         status: Mutex::new("Idle".into()),
         writer,
+        queued: Mutex::new(HashSet::new()),
     });
     let initial = snapshot_value(&live);
     validate_worker(&initial).map_err(|e| format!("worker snapshot is invalid: {e}"))?;
@@ -117,23 +176,376 @@ pub async fn spawn(
         }
     });
 
+    let trigger = Arc::new(NoteTrigger::default());
+    let (note_tx, mut note_rx) = mpsc::channel::<Found>(4);
+    let mut tasks = vec![query_task, ingress];
+    let scanning = live.settings.note_scan.is_some() && live.writer.can_scan();
+    if let (Some(period), true) = (live.settings.note_scan, scanning) {
+        tasks.push(tokio::spawn(scan_loop(
+            session.clone(),
+            Arc::clone(&live),
+            Arc::clone(&trigger),
+            note_tx,
+            period,
+        )));
+    } else {
+        drop(note_tx);
+    }
+
     let job_session = session.clone();
     let job_live = Arc::clone(&live);
     let jobs = tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
-            handle_payload(&job_session, &job_live, &runner, &bytes).await;
+        let mut notes_open = true;
+        loop {
+            // One job at a time. A Zenoh request goes first when both wait.
+            let job = tokio::select! {
+                biased;
+                bytes = rx.recv() => match bytes {
+                    Some(bytes) => Job::Zenoh(bytes),
+                    None => break,
+                },
+                found = note_rx.recv(), if notes_open => match found {
+                    Some(found) => Job::Note(Box::new(found)),
+                    None => { notes_open = false; continue; }
+                },
+            };
+            match job {
+                Job::Zenoh(bytes) => handle_payload(&job_session, &job_live, &runner, &bytes).await,
+                Job::Note(found) => {
+                    let id = found.id().to_string();
+                    handle_note(&job_session, &job_live, &runner, *found).await;
+                    job_live.queued.lock().expect("queued lock").remove(&id);
+                }
+            }
         }
     });
+    tasks.push(jobs);
 
     tracing::info!(
         worker = %live.settings.worker_id,
         runner = %live.settings.runner_kind,
+        notes = scanning,
         "doorbell worker is online"
     );
     Ok(Handle {
-        tasks: vec![query_task, ingress, jobs],
+        tasks,
         _token: token,
+        notes: trigger,
     })
+}
+
+/// Vaultgram note scan: on start (after the first catch-up), every
+/// `period`, after each catch-up, and shortly after a request-note sample.
+async fn scan_loop(
+    session: Session,
+    live: Arc<Live>,
+    trigger: Arc<NoteTrigger>,
+    tx: mpsc::Sender<Found>,
+    period: Duration,
+) {
+    let mut sub = match session.declare_subscriber(REQUEST_NOTES_KEY).await {
+        Ok(sub) => Some(sub),
+        Err(err) => {
+            tracing::warn!("vaultgram: request-note subscriber was not declared: {err}");
+            None
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let mut fallback = Some(started + READY_FALLBACK);
+    let mut again: Option<tokio::time::Instant> = None;
+    let mut first_sweep = true;
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = trigger.notify.notified() => {}
+            sample = async {
+                match sub.as_ref() {
+                    Some(sub) => sub.recv_async().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if sample.is_none() {
+                    sub = None;
+                    continue;
+                }
+                tokio::time::sleep(SAMPLE_SETTLE).await;
+                again = Some(tokio::time::Instant::now() + SAMPLE_AGAIN);
+            }
+            _ = async {
+                match again {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => { again = None; }
+            _ = async {
+                match fallback {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                fallback = None;
+                if !trigger.is_ready() {
+                    tracing::info!(
+                        worker = %live.settings.worker_id,
+                        "vaultgram: no hub catch-up yet; scanning the local tree"
+                    );
+                    trigger.ready.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        if !trigger.is_ready() {
+            continue;
+        }
+        // Own claims whose run is gone (a restart, or past the deadline).
+        let sweep_live = Arc::clone(&live);
+        let in_flight = live.queued.lock().expect("queued lock").clone();
+        let startup = first_sweep;
+        first_sweep = false;
+        let orphans = tokio::task::spawn_blocking(move || {
+            notes::orphans(
+                &*sweep_live.writer,
+                &sweep_live.settings.worker_id,
+                time::OffsetDateTime::now_utc(),
+                &in_flight,
+                startup,
+                sweep_live.settings.default_timeout,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        for orphan in orphans {
+            match live.writer.replace_own(
+                &orphan.result_rel,
+                orphan.note.as_bytes(),
+                &live.settings.worker_id,
+            ) {
+                Ok(()) => tracing::warn!(
+                    id = %orphan.id,
+                    note = %orphan.result_rel,
+                    reason = orphan.reason,
+                    "vaultgram: closed an orphaned InProgress claim as Error"
+                ),
+                Err(err) => tracing::info!(id = %orphan.id, "vaultgram: orphan not closed: {err}"),
+            }
+        }
+        let scan_live = Arc::clone(&live);
+        let found = tokio::task::spawn_blocking(move || {
+            notes::scan(
+                &*scan_live.writer,
+                &scan_live.settings.worker_id,
+                time::OffsetDateTime::now_utc(),
+                scan_live.settings.default_timeout,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        for item in found {
+            let fresh = live
+                .queued
+                .lock()
+                .expect("queued lock")
+                .insert(item.id().to_string());
+            if !fresh {
+                continue;
+            }
+            tracing::info!(worker = %live.settings.worker_id, id = %item.id(), "vaultgram: open request note");
+            if tx.send(item).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn handle_note(session: &Session, live: &Live, runner: &Runner, found: Found) {
+    match found {
+        Found::Run(job) => run_note(session, live, runner, &job).await,
+        Found::Bad(bad) => bad_note(session, live, &bad).await,
+    }
+}
+
+fn note_extra<'a>(job_rel: &'a str, reason: Option<&'a str>) -> NoteExtra<'a> {
+    NoteExtra {
+        request_ref: Some(job_rel),
+        reason,
+    }
+}
+
+async fn run_note(session: &Session, live: &Live, runner: &Runner, job: &NoteJob) {
+    let worker = live.settings.worker_id.as_str();
+    if live.writer.exists(&job.result_rel) {
+        return;
+    }
+    match claim_seen(&live.settings.state_dir, worker, &job.req.id) {
+        Ok(true) => {}
+        Ok(false) => {
+            replay(live, job);
+            return;
+        }
+        Err(()) => {
+            tracing::warn!(id = %job.req.id, "vaultgram: could not record the request id");
+            return;
+        }
+    }
+    let claim = render_note_with(
+        &job.req,
+        worker,
+        "InProgress",
+        &now_rfc3339(),
+        &format!("Claimed by {worker}; working on it.\n"),
+        None,
+        &note_extra(&job.request_rel, None),
+    );
+    match live
+        .writer
+        .write_new(&job.result_rel, claim.as_bytes(), worker)
+    {
+        Ok(()) => tracing::info!(id = %job.req.id, note = %job.result_rel, "vaultgram: claimed"),
+        Err(err) => {
+            tracing::info!(id = %job.req.id, "vaultgram: not claimed: {err}");
+            if err != "result note already exists" {
+                unsee(&live.settings.state_dir, worker, &job.req.id);
+            }
+            return;
+        }
+    }
+    let mut outcome = execute(session, live, runner, &job.req, Some(job)).await;
+    if outcome.result_ref.is_none() {
+        let status = notes::result_status(outcome.status);
+        let text = outcome
+            .reason
+            .map(|r| format!("{status}: {r}\n"))
+            .unwrap_or_else(|| format!("{status}\n"));
+        let note = render_note_with(
+            &job.req,
+            worker,
+            status,
+            &now_rfc3339(),
+            &text,
+            outcome.grok_session.as_deref(),
+            &note_extra(&job.request_rel, outcome.reason.or(Some(outcome.status))),
+        );
+        match live
+            .writer
+            .replace_own(&job.result_rel, note.as_bytes(), worker)
+        {
+            Ok(()) if status == "Error" => outcome.result_ref = Some(job.result_rel.clone()),
+            Ok(()) => {}
+            Err(err) => {
+                tracing::warn!(id = %job.req.id, "vaultgram: final result note not written: {err}")
+            }
+        }
+    }
+    finish(session, live, &job.req, &outcome).await;
+}
+
+/// The id already ran over Zenoh. If that left no result note (for
+/// example Rejected), record its outcome so the request note is closed.
+fn replay(live: &Live, job: &NoteJob) {
+    let worker = live.settings.worker_id.as_str();
+    let run = live
+        .settings
+        .state_dir
+        .join(worker)
+        .join("runs")
+        .join(format!("{}.json", safe_file_stem(&job.req.id)));
+    let Some(status) = fs::read(&run)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string))
+    else {
+        tracing::info!(id = %job.req.id, "vaultgram: same id is running over Zenoh; not run twice");
+        return;
+    };
+    let result = notes::result_status(&status);
+    let reason = format!("already handled over Zenoh with status {status}");
+    let note = render_note_with(
+        &job.req,
+        worker,
+        result,
+        &now_rfc3339(),
+        &format!("{reason}\n"),
+        None,
+        &note_extra(&job.request_rel, Some(&reason)),
+    );
+    match live
+        .writer
+        .write_new(&job.result_rel, note.as_bytes(), worker)
+    {
+        Ok(()) => {
+            tracing::info!(id = %job.req.id, "vaultgram: recorded the Zenoh outcome; not run twice")
+        }
+        Err(err) => {
+            tracing::info!(id = %job.req.id, "vaultgram: Zenoh outcome not recorded: {err}")
+        }
+    }
+}
+
+/// A request note to this worker that cannot run: claim it with Error.
+async fn bad_note(session: &Session, live: &Live, bad: &BadNote) {
+    let worker = live.settings.worker_id.as_str();
+    if live.writer.exists(&bad.result_rel) {
+        return;
+    }
+    let _ = claim_seen(&live.settings.state_dir, worker, &bad.id);
+    let req = Request {
+        id: bad.id.clone(),
+        from: bad.from.clone(),
+        to: bad.to.clone(),
+        mode: Mode::Now,
+        at: None,
+        on_miss: None,
+        expires: None,
+        timeout: None,
+        callback: None,
+        approved: None,
+        max_turns: None,
+        body: bad.body.clone(),
+    };
+    let reason = truncate(&bad.reason, 400);
+    let note = render_note_with(
+        &req,
+        worker,
+        "Error",
+        &now_rfc3339(),
+        &format!("Error: {reason}\n"),
+        None,
+        &note_extra(&bad.request_rel, Some(&reason)),
+    );
+    if let Err(err) = live
+        .writer
+        .write_new(&bad.result_rel, note.as_bytes(), worker)
+    {
+        tracing::info!(id = %bad.id, "vaultgram: invalid request note not claimed: {err}");
+        return;
+    }
+    tracing::warn!(id = %bad.id, "vaultgram: invalid request note: {reason}");
+    publish_callback(
+        session,
+        worker,
+        &bad.id,
+        &bad.from,
+        "Error",
+        Some("request note is invalid"),
+        Some(&bad.result_rel),
+    )
+    .await;
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn unsee(dir: &Path, worker_id: &str, id: &str) {
+    let _ = fs::remove_file(dir.join(worker_id).join("seen").join(safe_file_stem(id)));
 }
 
 async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: &[u8]) {
@@ -177,7 +589,7 @@ async fn handle_payload(session: &Session, live: &Live, runner: &Runner, bytes: 
         }
         Ok(true) => {}
     }
-    let outcome = execute(session, live, runner, &req).await;
+    let outcome = execute(session, live, runner, &req, None).await;
     finish(session, live, &req, &outcome).await;
 }
 
@@ -199,7 +611,13 @@ fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
     }
 }
 
-async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request) -> Outcome {
+async fn execute(
+    session: &Session,
+    live: &Live,
+    runner: &Runner,
+    req: &Request,
+    note: Option<&NoteJob>,
+) -> Outcome {
     if let Err(kind) = runner_allowed(&req.body, req.approved) {
         return bare("Rejected", Some(kind.reason()));
     }
@@ -229,9 +647,16 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                 tracing::warn!("doorbell idle snapshot was not published: {err}");
             }
             match result {
-                Ok(text) if !text.is_empty() => {
-                    store(live, req, "Done", &text, Some("ok"), grok_session)
-                }
+                Ok(text) if !text.is_empty() => store(
+                    live,
+                    req,
+                    note,
+                    "Done",
+                    &text,
+                    Some("ok"),
+                    grok_session,
+                    None,
+                ),
                 Ok(_) => {
                     bare("Error", Some("the runner returned no message")).session(grok_session)
                 }
@@ -242,7 +667,16 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
                     bare("Rejected", Some(reason)).session(grok_session)
                 }
                 Err(RunError::Partial { reason, text }) if !text.is_empty() => {
-                    let outcome = store(live, req, "Error", &text, None, grok_session);
+                    let outcome = store(
+                        live,
+                        req,
+                        note,
+                        "Error",
+                        &text,
+                        None,
+                        grok_session,
+                        Some(reason),
+                    );
                     if outcome.result_ref.is_some() {
                         outcome.with_reason(reason)
                     } else {
@@ -261,14 +695,46 @@ async fn execute(session: &Session, live: &Live, runner: &Runner, req: &Request)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store(
     live: &Live,
     req: &Request,
+    note_job: Option<&NoteJob>,
     status: &'static str,
     answer: &str,
     proxy_note: Option<&'static str>,
     grok_session: Option<String>,
+    reason: Option<&str>,
 ) -> Outcome {
+    if let Some(job) = note_job {
+        // Vaultgram: rewrite our own InProgress claim.
+        let note = render_note_with(
+            req,
+            &live.settings.worker_id,
+            status,
+            &now_rfc3339(),
+            answer,
+            grok_session.as_deref(),
+            &note_extra(&job.request_rel, reason),
+        );
+        return match live.writer.replace_own(
+            &job.result_rel,
+            note.as_bytes(),
+            &live.settings.worker_id,
+        ) {
+            Ok(()) => Outcome {
+                status,
+                reason: None,
+                proxy_note,
+                result_ref: Some(job.result_rel.clone()),
+                grok_session,
+            },
+            Err(err) => {
+                tracing::warn!(id = %req.id, "vaultgram: result note not rewritten: {err}");
+                bare("Error", Some("could not write the result note")).session(grok_session)
+            }
+        };
+    }
     let now = time::OffsetDateTime::now_utc();
     let rel = match result_rel(&req.id, now) {
         Ok(rel) => rel,

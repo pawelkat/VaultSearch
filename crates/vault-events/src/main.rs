@@ -246,6 +246,39 @@ enum Cmd {
         #[arg(long, default_value = net::CLI_REQUESTER)]
         device: String,
     },
+    /// Vaultgram with Zenoh messaging off: run the doorbell workers from
+    /// `~/.config/vault-doorbell/config.env` and scan `Agents/Requests/**`
+    /// in a vault folder that something else syncs (rclone, Drive). No hub,
+    /// no router, no agent, no network.
+    DoorbellNotes {
+        /// Vault root (default: VAULT_LOCAL from the vault-rclone config).
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        /// State dir for writer-claim bookkeeping.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = vault::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
+    /// Print what the grok worker's environment looks like from this
+    /// process: identity, session, PATH, proxy and CA settings, resolv.conf,
+    /// `grok --version`, DNS/TCP/HTTPS reachability of api.x.ai and whether
+    /// `~/.grok/auth.json` is readable. Secrets are never printed. Run it
+    /// from the same launch path as the worker to compare launch paths.
+    DoorbellDiag {
+        /// Also print the environment (secret-looking values redacted).
+        #[arg(long)]
+        env: bool,
+        /// Skip the DNS, TCP and HTTPS checks.
+        #[arg(long)]
+        no_net: bool,
+        /// Also run one real grok job (the worker's own runner) asking for pong.
+        #[arg(long)]
+        pong: bool,
+        /// Deadline for the pong job.
+        #[arg(long, default_value_t = 150)]
+        pong_secs: u64,
+    },
     /// Validate a doorbell request file and put it on `vault/request/<to>`.
     DoorbellPut {
         file: PathBuf,
@@ -771,6 +804,42 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 }
             }
             Ok(())
+        }
+        Cmd::DoorbellDiag {
+            env,
+            no_net,
+            pong,
+            pong_secs,
+        } => {
+            let lines = vault_doorbell::diag_report(vault_doorbell::DiagOptions {
+                env,
+                net: !no_net,
+                pong,
+                pong_timeout: std::time::Duration::from_secs(pong_secs.clamp(10, 900)),
+            })
+            .await;
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Cmd::DoorbellNotes {
+            vault,
+            state_dir,
+            max_bytes,
+        } => {
+            let vault = match vault {
+                Some(v) => v,
+                None => vault_rclone::Config::load(None)?
+                    .require_local()?
+                    .to_path_buf(),
+            };
+            agent::run_notes_only(
+                vault,
+                state_dir.unwrap_or_else(|| default_share().join("notes-only")),
+                max_bytes,
+            )
+            .await
         }
         Cmd::DoorbellPut { file, connect } => {
             let bytes = std::fs::read(&file)?;

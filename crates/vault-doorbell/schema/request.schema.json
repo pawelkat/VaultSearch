@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pawelkat.github.io/vault-ontology/schema/request.schema.json",
   "title": "Doorbell request message (JSON-LD)",
-  "description": "Request the registrar receives and forwards. No status on the message itself (use the record schema for a snapshot with status). The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
+  "description": "Request message for one worker (on vault/request/<workerId>, or the same request also written as a Vaultgram request note). No status on the message itself (use the record schema for a snapshot with status). to may be a group address only on the Zenoh-only path (deliveredVia omitted or ZenohMessage); with VaultNote or Both it must be one named worker. The @context URL does not resolve publicly; consumers bundle context/doorbell-v1.context.jsonld. Omit unknown or inapplicable keys; never JSON null.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -72,7 +72,7 @@
     "expires": {
       "type": "string",
       "pattern": "^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
-      "description": "xsd:duration (for example PT48H)."
+      "description": "xsd:duration (for example PT48H). Wait limit for WhenAvailable, and for At + Wait: a registrar queue entry or a waiting Vaultgram request note."
     },
     "timeout": {
       "type": "string",
@@ -117,6 +117,14 @@
     "ts": {
       "type": "string",
       "format": "date-time"
+    },
+    "deliveredVia": {
+      "enum": [
+        "VaultNote",
+        "ZenohMessage",
+        "Both"
+      ],
+      "description": "Optional. How the request was offered: VaultNote (a request note only), ZenohMessage (a doorbell put only; the default when omitted) or Both (note plus doorbell with the same id). With VaultNote or Both, to must be one named worker, never a group address such as any-llm."
     }
   },
   "allOf": [
@@ -193,6 +201,28 @@
           "required": [
             "expires"
           ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "deliveredVia": {
+            "enum": [
+              "VaultNote",
+              "Both"
+            ]
+          }
+        },
+        "required": [
+          "deliveredVia"
+        ]
+      },
+      "then": {
+        "properties": {
+          "to": {
+            "pattern": "^(?!(any|all)(-|$))[a-z0-9]+(-[a-z0-9]+)*$"
+          }
         }
       }
     }

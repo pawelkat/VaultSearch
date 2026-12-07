@@ -61,6 +61,19 @@ pub fn client_config(connect: &[String]) -> Result<Config, BoxError> {
     Ok(c)
 }
 
+/// A Zenoh session that talks to no one: peer mode, no listen endpoints, no
+/// connect endpoints, no multicast or gossip scouting. For a worker that
+/// only scans vault notes (Zenoh messaging off).
+pub fn isolated_config() -> Result<Config, BoxError> {
+    let mut c = Config::default();
+    c.insert_json5("mode", "\"peer\"")?;
+    c.insert_json5("listen/endpoints", "[]")?;
+    c.insert_json5("connect/endpoints", "[]")?;
+    c.insert_json5("scouting/multicast/enabled", "false")?;
+    c.insert_json5("scouting/gossip/enabled", "false")?;
+    Ok(c)
+}
+
 /// Add `from=<device>` to a selector (`key` or `key?a=b`), so the answering
 /// side can log who asked. Servers that ignore it answer as before.
 pub fn with_from(selector: &str, from: &str) -> String {
