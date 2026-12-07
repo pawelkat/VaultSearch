@@ -75,10 +75,12 @@ pub async fn start(
         tracing::warn!("grok doorbell worker not started: {reason}");
     }
     let mut handles = Vec::new();
-    let qwen_runner = Runner::QwenProxy {
-        base_url: host.qwen.proxy_url.clone(),
-    };
-    handles.push(spawn(session.clone(), host.qwen, qwen_runner, Arc::clone(&writer)).await?);
+    if let Some(qwen) = host.qwen {
+        let qwen_runner = Runner::QwenProxy {
+            base_url: qwen.proxy_url.clone(),
+        };
+        handles.push(spawn(session.clone(), qwen, qwen_runner, Arc::clone(&writer)).await?);
+    }
     if let Some(reason) = &host.llama_skip {
         tracing::warn!("llama doorbell worker not started: {reason}");
     }
@@ -103,6 +105,11 @@ pub async fn start(
             Ok(handle) => handles.push(handle),
             Err(err) => tracing::warn!("grok doorbell worker not started: {err}"),
         }
+    }
+    if handles.is_empty() {
+        return Err(
+            "no doorbell worker could start (no Qwen worker; Grok worker not configured)".into(),
+        );
     }
     Ok(Some(handles))
 }

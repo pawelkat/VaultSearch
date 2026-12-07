@@ -1410,6 +1410,53 @@ fn is_result_note(rel: &str) -> bool {
         )
 }
 
+/// Vaultgram without Zenoh messaging: run the doorbell workers from
+/// `~/.config/vault-doorbell/config.env` on an isolated local session
+/// (no router, no hub, no multicast) and scan the vault tree for request
+/// notes. Files arrive and leave by whatever else syncs the folder (rclone
+/// bisync, Drive, a manual copy). Result notes are written through the same
+/// named-writer path; no agent is running, so the claim files are only
+/// bookkeeping. Runs until SIGINT or SIGTERM.
+pub async fn run_notes_only(
+    vault: PathBuf,
+    state_dir: PathBuf,
+    max_bytes: u64,
+) -> Result<(), net::BoxError> {
+    let vault = vault
+        .canonicalize()
+        .map_err(|e| io::Error::other(format!("vault {}: {e}", vault.display())))?;
+    std::fs::create_dir_all(&state_dir)?;
+    let session = zenoh::open(vault_common::session::isolated_config()?).await?;
+    let writer: vault_doorbell::SharedWriter = Arc::new(AgentNoteWriter {
+        vault: vault.clone(),
+        claims: claims::claims_dir(&state_dir),
+        max_bytes,
+    });
+    let handles = match vault_doorbell::start(&session, writer).await? {
+        Some(handles) => handles,
+        None => {
+            return Err("the doorbell module is off (VAULT_DOORBELL_ENABLE=1 is not set)".into())
+        }
+    };
+    // The folder is whatever it is; there is no hub to catch up from.
+    for h in &handles {
+        h.caught_up();
+    }
+    tracing::info!(
+        "vaultgram notes-only: {} worker(s) scanning {} (no Zenoh messaging)",
+        handles.len(),
+        vault.display()
+    );
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    drop(handles);
+    session.close().await?;
+    Ok(())
+}
+
 /// Run the agent until `shutdown` flips to `true` (or forever).
 pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), net::BoxError> {
     let vault = opts

@@ -91,10 +91,12 @@ impl BridgeSettings {
     }
 }
 
-/// Qwen is required when the module is on. Grok is optional.
+/// Qwen is optional: a host with no local model (a phone) leaves
+/// `VAULT_DOORBELL_WORKER` unset and enables only the Grok worker. At least
+/// one of the two is required when the module is on.
 #[derive(Debug, Clone)]
 pub struct Host {
-    pub qwen: Settings,
+    pub qwen: Option<Settings>,
     pub grok: Option<GrokWorker>,
     /// Grok was requested but not configured well enough to start.
     /// The Qwen worker still starts.
@@ -136,6 +138,8 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_RUNNER",
     "VAULT_DOORBELL_PROXY",
     "VAULT_DOORBELL_STATE_DIR",
+    "VAULT_DOORBELL_NOTES",
+    "VAULT_DOORBELL_NOTE_SCAN_SECS",
     "VAULT_DOORBELL_GROK_ENABLE",
     "VAULT_DOORBELL_GROK_WORKER",
     "VAULT_DOORBELL_GROK_WORKDIR",
@@ -182,34 +186,51 @@ pub fn host_from(file: &BTreeMap<String, String>) -> Result<Option<Host>, BoxErr
     if enable != "1" {
         return Ok(None);
     }
-    let worker_id = required(file, "VAULT_DOORBELL_WORKER")?;
     let device_id = required(file, "VAULT_DOORBELL_DEVICE")?;
-    let runner_kind = required(file, "VAULT_DOORBELL_RUNNER")?;
-    let proxy_url = required(file, "VAULT_DOORBELL_PROXY")?;
-    if !is_slug(&worker_id) {
-        return Err(format!("VAULT_DOORBELL_WORKER {worker_id:?} is not a slug").into());
-    }
     if !is_slug(&device_id) {
         return Err(format!("VAULT_DOORBELL_DEVICE {device_id:?} is not a slug").into());
     }
-    if runner_kind != "QwenProxy" {
-        return Err(format!("runner {runner_kind} is not implemented").into());
-    }
+    let grok_only = file
+        .get("VAULT_DOORBELL_WORKER")
+        .is_none_or(|v| v.is_empty())
+        && file.get("VAULT_DOORBELL_GROK_ENABLE").map(String::as_str) == Some("1");
+    let qwen_cfg = if grok_only {
+        None
+    } else {
+        let worker_id = required(file, "VAULT_DOORBELL_WORKER")?;
+        let runner_kind = required(file, "VAULT_DOORBELL_RUNNER")?;
+        let proxy_url = required(file, "VAULT_DOORBELL_PROXY")?;
+        if !is_slug(&worker_id) {
+            return Err(format!("VAULT_DOORBELL_WORKER {worker_id:?} is not a slug").into());
+        }
+        if runner_kind != "QwenProxy" {
+            return Err(format!("runner {runner_kind} is not implemented").into());
+        }
+        Some((worker_id, runner_kind, proxy_url))
+    };
     let state_dir = file
         .get("VAULT_DOORBELL_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share/vault-doorbell"));
-    let qwen = Settings {
-        worker_id: worker_id.clone(),
+    let qwen_id = qwen_cfg.as_ref().map(|(id, _, _)| id.clone());
+    let qwen = qwen_cfg.map(|(worker_id, runner_kind, proxy_url)| Settings {
+        worker_id,
         device_id: device_id.clone(),
         runner_kind,
         proxy_url,
         state_dir: state_dir.clone(),
         default_timeout: DEFAULT_TIMEOUT,
         note_scan: note_scan_from(file),
-    };
-    let (grok, grok_skip) = grok_worker(file, &device_id, &worker_id, &state_dir);
-    let taken: Vec<&str> = std::iter::once(worker_id.as_str())
+    });
+    let (grok, grok_skip) = grok_worker(
+        file,
+        &device_id,
+        qwen_id.as_deref().unwrap_or(""),
+        &state_dir,
+    );
+    let taken: Vec<&str> = qwen_id
+        .as_deref()
+        .into_iter()
         .chain(grok.as_ref().map(|g| g.settings.worker_id.as_str()))
         .collect();
     let (llama, llama_skip) = match llama_worker(file, &device_id, &taken, &state_dir, &home()) {
@@ -741,11 +762,14 @@ mod tests {
     #[test]
     fn qwen_keys_alone_start_only_qwen() {
         let host = host_from(&qwen_map()).unwrap().unwrap();
-        assert_eq!(host.qwen.worker_id, "towerx-qwen");
-        assert_eq!(host.qwen.runner_kind, "QwenProxy");
+        assert_eq!(host.qwen.as_ref().unwrap().worker_id, "towerx-qwen");
+        assert_eq!(host.qwen.as_ref().unwrap().runner_kind, "QwenProxy");
         assert!(host.grok.is_none());
         assert!(host.grok_skip.is_none());
-        assert_eq!(host.qwen.default_timeout, Duration::from_secs(180));
+        assert_eq!(
+            host.qwen.as_ref().unwrap().default_timeout,
+            Duration::from_secs(180)
+        );
     }
 
     #[test]
@@ -753,6 +777,38 @@ mod tests {
         let mut map = qwen_map();
         map.insert("VAULT_DOORBELL_ENABLE".into(), "0".into());
         assert!(host_from(&map).unwrap().is_none());
+    }
+
+    #[test]
+    fn grok_only_host_has_no_qwen_worker() {
+        let map = BTreeMap::from([
+            ("VAULT_DOORBELL_ENABLE".into(), "1".into()),
+            ("VAULT_DOORBELL_DEVICE".into(), "s24-termux".into()),
+            ("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into()),
+            ("VAULT_DOORBELL_GROK_WORKER".into(), "s24-grok".into()),
+            ("VAULT_DOORBELL_GROK_WORKDIR".into(), "/tmp/gw".into()),
+            ("VAULT_DOORBELL_NOTE_SCAN_SECS".into(), "60".into()),
+        ]);
+        let host = host_from(&map).unwrap().unwrap();
+        assert!(host.qwen.is_none());
+        let grok = host.grok.unwrap();
+        assert_eq!(grok.settings.worker_id, "s24-grok");
+        assert_eq!(grok.settings.note_scan, Some(Duration::from_secs(60)));
+        // Without Grok, a missing WORKER is still an error.
+        let mut bare = map.clone();
+        bare.remove("VAULT_DOORBELL_GROK_ENABLE");
+        assert!(host_from(&bare).is_err());
+        // Scan off.
+        let mut off = map;
+        off.insert("VAULT_DOORBELL_NOTES".into(), "0".into());
+        assert!(host_from(&off)
+            .unwrap()
+            .unwrap()
+            .grok
+            .unwrap()
+            .settings
+            .note_scan
+            .is_none());
     }
 
     #[test]
@@ -784,7 +840,7 @@ mod tests {
         map.remove("VAULT_DOORBELL_GROK_WORKDIR");
         let host = host_from(&map).unwrap().unwrap();
         assert!(host.grok.is_none());
-        assert_eq!(host.qwen.worker_id, "towerx-qwen");
+        assert_eq!(host.qwen.as_ref().unwrap().worker_id, "towerx-qwen");
         assert!(host.grok_skip.unwrap().contains("WORKDIR"));
     }
 
@@ -831,7 +887,7 @@ mod tests {
         map.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "Koder".into());
         let host = host_from(&map).unwrap().unwrap();
         assert!(host.grok.is_none());
-        assert!(host.qwen.worker_id == "towerx-qwen");
+        assert!(host.qwen.as_ref().unwrap().worker_id == "towerx-qwen");
         assert!(host.grok_skip.unwrap().contains("not a slug"));
     }
 
@@ -899,7 +955,7 @@ mod tests {
             let host = host_from(&map).unwrap().unwrap();
             assert!(host.llama.is_none(), "{key}={value}");
             assert!(host.llama_skip.is_some(), "{key}={value}");
-            assert_eq!(host.qwen.worker_id, "towerx-qwen");
+            assert_eq!(host.qwen.as_ref().unwrap().worker_id, "towerx-qwen");
         }
         let mut map = llama_map(dir.path());
         map.insert("VAULT_DOORBELL_LLAMA_MAX_MODELS".into(), "2".into());
@@ -995,7 +1051,7 @@ mod tests {
             let host = host_from(&map).unwrap().unwrap();
             assert!(host.grok.is_none(), "{bad}");
             assert!(host.grok_skip.unwrap().contains("PERMISSION_MODE"), "{bad}");
-            assert_eq!(host.qwen.worker_id, "towerx-qwen");
+            assert_eq!(host.qwen.as_ref().unwrap().worker_id, "towerx-qwen");
         }
     }
 }
