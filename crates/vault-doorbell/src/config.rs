@@ -131,6 +131,9 @@ pub struct GrokWorker {
     pub permission: GrokPermission,
     /// `VAULT_DOORBELL_GROK_OUTPUT` and `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS`.
     pub exec: GrokExec,
+    /// `VAULT_DOORBELL_GROK_DIAG` as the process reads it: `off` (unset or
+    /// anything but the two values below), `1` or `pong`.
+    pub diag_mode: &'static str,
 }
 
 const KEYS: &[&str] = &[
@@ -563,6 +566,7 @@ fn grok_worker(
             allow_rules,
             permission,
             exec,
+            diag_mode: diag_mode_from(file),
         }),
         None,
     )
@@ -762,6 +766,20 @@ fn state_dir(file: &BTreeMap<String, String>) -> PathBuf {
     merged(file, "VAULT_DOORBELL_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share/vault-doorbell"))
+}
+
+/// The effective diagnostics mode of a resolved key map: `off` unless the
+/// value is `1` or `pong`.
+fn diag_mode_from(file: &BTreeMap<String, String>) -> &'static str {
+    match file
+        .get("VAULT_DOORBELL_GROK_DIAG")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1") => "1",
+        Some("pong") => "pong",
+        _ => "off",
+    }
 }
 
 /// `VAULT_DOORBELL_GROK_DIAG` (config file or environment): `1` logs the

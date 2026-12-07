@@ -79,9 +79,20 @@ pub struct Handle {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _token: zenoh::liveliness::LivelinessToken,
     notes: Arc<NoteTrigger>,
+    runtime: Option<serde_json::Value>,
 }
 
 impl Handle {
+    /// This worker's caps v2 `WorkerRuntime` node, when the host built one.
+    pub fn runtime(&self) -> Option<&serde_json::Value> {
+        self.runtime.as_ref()
+    }
+
+    pub(crate) fn with_runtime(mut self, node: serde_json::Value) -> Self {
+        self.runtime = Some(node);
+        self
+    }
+
     /// Hub catch-up finished: the vault tree is current, scan now.
     pub fn caught_up(&self) {
         self.notes.caught_up();
@@ -231,6 +242,7 @@ pub async fn spawn(
         tasks,
         _token: token,
         notes: trigger,
+        runtime: None,
     })
 }
 

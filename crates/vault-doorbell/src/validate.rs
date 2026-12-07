@@ -12,6 +12,7 @@ const REQUEST_SCHEMA: &str = include_str!("../schema/request.schema.json");
 const CALLBACK_SCHEMA: &str = include_str!("../schema/callback.schema.json");
 const REQUEST_NOTE_SCHEMA: &str = include_str!("../schema/request-note.schema.json");
 const RESULT_NOTE_SCHEMA: &str = include_str!("../schema/result-note.schema.json");
+const CAPS_SCHEMA: &str = include_str!("../schema/caps-v2.schema.json");
 
 fn compile(text: &str) -> Validator {
     let schema: Value = serde_json::from_str(text).expect("bundled schema is JSON");
@@ -47,6 +48,11 @@ fn result_note_validator() -> &'static Validator {
     &V
 }
 
+fn caps_validator() -> &'static Validator {
+    static V: LazyLock<Validator> = LazyLock::new(|| compile(CAPS_SCHEMA));
+    &V
+}
+
 /// Vaultgram note frontmatter is plain JSON (no JSON-LD context).
 fn plain(validator: &Validator, doc: &Value) -> Result<(), String> {
     match validator.validate(doc) {
@@ -71,6 +77,11 @@ fn explain(validator: &Validator, doc: &Value) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// A caps v2 document as served on `vault/caps/<device>` (caps-v2.schema.json).
+pub fn validate_caps(doc: &Value) -> Result<(), String> {
+    plain(caps_validator(), doc)
 }
 
 pub fn validate_worker(doc: &Value) -> Result<(), String> {

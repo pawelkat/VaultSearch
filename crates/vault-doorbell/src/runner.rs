@@ -121,6 +121,14 @@ impl GrokPermission {
             _ => None,
         }
     }
+
+    /// The config value, as reported in `WorkerRuntime.permissionMode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restricted => "restricted",
+            Self::Full => "full",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

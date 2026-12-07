@@ -1,0 +1,132 @@
+{
+  "@context": {
+    "@version": 1.1,
+    "@vocab": "https://pawelkat.github.io/vault-ontology/ns#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "vid": "https://pawelkat.github.io/vault-ontology/id/",
+    "label": "http://www.w3.org/2000/01/rdf-schema#label",
+    "comment": "http://www.w3.org/2000/01/rdf-schema#comment",
+    "accessMode": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#accessMode",
+      "@type": "@vocab"
+    },
+    "availableModel": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#availableModel",
+      "@type": "@id",
+      "@container": "@set"
+    },
+    "binaryVersion": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#binaryVersion"
+    },
+    "codeRoot": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#codeRoot"
+    },
+    "configuredContext": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#configuredContext",
+      "@type": "xsd:positiveInteger"
+    },
+    "diagMode": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#diagMode"
+    },
+    "endpointUrl": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#endpointUrl",
+      "@type": "xsd:anyURI"
+    },
+    "fileFormat": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#fileFormat"
+    },
+    "fileName": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#fileName"
+    },
+    "fileSizeBytes": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#fileSizeBytes",
+      "@type": "xsd:positiveInteger"
+    },
+    "finishGraceSecs": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#finishGraceSecs",
+      "@type": "xsd:positiveInteger"
+    },
+    "gitCommit": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#gitCommit"
+    },
+    "hostedOn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#hostedOn",
+      "@type": "@id"
+    },
+    "huggingFaceRepo": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#huggingFaceRepo"
+    },
+    "launchCommand": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#launchCommand"
+    },
+    "maxTokensSuggest": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
+      "@type": "xsd:positiveInteger"
+    },
+    "modelFamily": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#modelFamily"
+    },
+    "modelId": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#modelId"
+    },
+    "nCtx": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#nCtx",
+      "@type": "xsd:positiveInteger"
+    },
+    "ontologyVersion": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#ontologyVersion"
+    },
+    "outputMode": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#outputMode"
+    },
+    "parameterSize": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#parameterSize"
+    },
+    "permissionMode": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#permissionMode"
+    },
+    "providesSkill": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#providesSkill",
+      "@type": "@vocab",
+      "@container": "@set"
+    },
+    "quantization": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#quantization"
+    },
+    "ready": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#ready",
+      "@type": "xsd:boolean"
+    },
+    "requiresService": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requiresService",
+      "@type": "@vocab",
+      "@container": "@set"
+    },
+    "runtimeOf": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#runtimeOf",
+      "@type": "@id"
+    },
+    "scope": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#scope",
+      "@type": "@vocab"
+    },
+    "servesModel": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#servesModel",
+      "@type": "@id"
+    },
+    "transport": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#transport",
+      "@type": "@vocab"
+    },
+    "trustedSenders": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#trustedSenders"
+    },
+    "workerId": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#workerId"
+    },
+    "schemaVersion": null,
+    "@graph": null,
+    "linkBase": null
+  }
+}
