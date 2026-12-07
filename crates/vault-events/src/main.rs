@@ -409,6 +409,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 backup_interval: Duration::from_secs(backup_interval),
                 backup_dry_run,
                 transfer: transfer_opts(inline_max, chunk_size),
+                host_doorbell: true,
             };
             hub::run(opts, None).await
         }
@@ -488,6 +489,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 caps_search_socket: caps_search_socket.unwrap_or_else(caps::default_search_socket),
                 caps_model_env: caps_model_env.or_else(caps::default_model_env),
                 caps_allowlist: caps_allowlist.or_else(caps::default_allowlist),
+                host_doorbell: true,
             };
             agent::run(opts, None).await
         }
