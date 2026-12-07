@@ -578,12 +578,7 @@ mod tests {
             )
             .unwrap();
         index
-            .upsert(
-                "Inventory/Phones/note4c.md",
-                1,
-                &[phone],
-                &[vec![0.8, 0.2]],
-            )
+            .upsert("Inventory/Phones/note4c.md", 1, &[phone], &[vec![0.8, 0.2]])
             .unwrap();
         let hits = index.search(&[1.0, 0.0], 2).unwrap();
         assert_eq!(hits.len(), 2);
@@ -615,7 +610,10 @@ mod tests {
             resolve_k_bounds(DAEMON_DEFAULT_K, DAEMON_MAX_K, None, None),
             (6, 12)
         );
-        assert_eq!(resolve_k_bounds(MCP_DEFAULT_K, MCP_MAX_K, None, None), (4, 4));
+        assert_eq!(
+            resolve_k_bounds(MCP_DEFAULT_K, MCP_MAX_K, None, None),
+            (4, 4)
+        );
         assert_eq!(
             resolve_k_bounds(MCP_DEFAULT_K, MCP_MAX_K, Some(10), Some(15)),
             (10, 15)
