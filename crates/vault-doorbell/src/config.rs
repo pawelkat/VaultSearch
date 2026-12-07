@@ -26,6 +26,26 @@ pub struct Settings {
     pub state_dir: PathBuf,
     /// Used when the request omits `timeout`. Capped at [`MAX_TIMEOUT`].
     pub default_timeout: Duration,
+    /// Vaultgram: scan `Agents/Requests/**` this often (also on start,
+    /// after hub catch-up and on a `vault/notes/Agents/Requests/**`
+    /// sample). `None` turns the note scan off.
+    pub note_scan: Option<Duration>,
+}
+
+/// Default Vaultgram scan period.
+pub const DEFAULT_NOTE_SCAN: Duration = Duration::from_secs(180);
+
+/// `VAULT_DOORBELL_NOTES=0` turns the note scan off (default on);
+/// `VAULT_DOORBELL_NOTE_SCAN_SECS` sets the period (30..=3600).
+pub fn note_scan_from(file: &BTreeMap<String, String>) -> Option<Duration> {
+    if file.get("VAULT_DOORBELL_NOTES").map(String::as_str) == Some("0") {
+        return None;
+    }
+    let secs = file
+        .get("VAULT_DOORBELL_NOTE_SCAN_SECS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(30, 3600));
+    Some(secs.map(Duration::from_secs).unwrap_or(DEFAULT_NOTE_SCAN))
 }
 
 /// Callback-bridge settings. Webhook URLs stay in `webhooks.env`, not here.
@@ -186,6 +206,7 @@ pub fn host_from(file: &BTreeMap<String, String>) -> Result<Option<Host>, BoxErr
         proxy_url,
         state_dir: state_dir.clone(),
         default_timeout: DEFAULT_TIMEOUT,
+        note_scan: note_scan_from(file),
     };
     let (grok, grok_skip) = grok_worker(file, &device_id, &worker_id, &state_dir);
     let taken: Vec<&str> = std::iter::once(worker_id.as_str())
@@ -349,6 +370,7 @@ pub fn llama_worker(
             proxy_url: String::new(),
             state_dir: state_dir.to_path_buf(),
             default_timeout,
+            note_scan: note_scan_from(file),
         },
         switch: crate::llama::LlamaSwitch {
             device_id: device_id.to_string(),
@@ -501,6 +523,7 @@ fn grok_worker(
                 proxy_url: String::new(),
                 state_dir: state_dir.to_path_buf(),
                 default_timeout,
+                note_scan: note_scan_from(file),
             },
             bin,
             workdir,

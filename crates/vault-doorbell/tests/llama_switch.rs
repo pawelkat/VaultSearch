@@ -417,6 +417,7 @@ async fn doorbell_worker_runs_the_switch_and_rejects_untrusted() {
         proxy_url: String::new(),
         state_dir: rig.state.join("doorbell"),
         default_timeout: Duration::from_secs(60),
+        note_scan: None,
     };
     let _worker = spawn(
         worker_session,

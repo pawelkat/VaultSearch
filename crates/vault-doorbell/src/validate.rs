@@ -10,6 +10,8 @@ use serde_json::Value;
 const WORKER_SCHEMA: &str = include_str!("../schema/worker.schema.json");
 const REQUEST_SCHEMA: &str = include_str!("../schema/request.schema.json");
 const CALLBACK_SCHEMA: &str = include_str!("../schema/callback.schema.json");
+const REQUEST_NOTE_SCHEMA: &str = include_str!("../schema/request-note.schema.json");
+const RESULT_NOTE_SCHEMA: &str = include_str!("../schema/result-note.schema.json");
 
 fn compile(text: &str) -> Validator {
     let schema: Value = serde_json::from_str(text).expect("bundled schema is JSON");
@@ -33,6 +35,34 @@ fn request_validator() -> &'static Validator {
 fn callback_validator() -> &'static Validator {
     static V: LazyLock<Validator> = LazyLock::new(|| compile(CALLBACK_SCHEMA));
     &V
+}
+
+fn request_note_validator() -> &'static Validator {
+    static V: LazyLock<Validator> = LazyLock::new(|| compile(REQUEST_NOTE_SCHEMA));
+    &V
+}
+
+fn result_note_validator() -> &'static Validator {
+    static V: LazyLock<Validator> = LazyLock::new(|| compile(RESULT_NOTE_SCHEMA));
+    &V
+}
+
+/// Vaultgram note frontmatter is plain JSON (no JSON-LD context).
+fn plain(validator: &Validator, doc: &Value) -> Result<(), String> {
+    match validator.validate(doc) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Frontmatter of `Agents/Requests/YYYY-MM/<id>.md` (request-note.schema.json).
+pub fn validate_request_note(frontmatter: &Value) -> Result<(), String> {
+    plain(request_note_validator(), frontmatter)
+}
+
+/// Frontmatter of `Agents/Results/YYYY-MM/<id>.md` (result-note.schema.json).
+pub fn validate_result_note(frontmatter: &Value) -> Result<(), String> {
+    plain(result_note_validator(), frontmatter)
 }
 
 fn explain(validator: &Validator, doc: &Value) -> Result<(), String> {
@@ -112,6 +142,44 @@ mod tests {
         let mut bad = callback.clone();
         bad["status"] = json!("Queued");
         assert!(validate_callback(&bad).is_err());
+    }
+
+    #[test]
+    fn bundled_schemas_are_ontology_77eacfa() {
+        // LlamaSwitch in the worker enum (towerx-llama snapshot).
+        let llama = worker_snapshot("towerx-llama", "towerx", "LlamaSwitch", Some("Idle"));
+        validate_worker(&llama).unwrap();
+        // deliveredVia on the request message; group only on Zenoh.
+        let mut doc = request("Now");
+        doc["deliveredVia"] = json!("Both");
+        validate_request(&doc).unwrap();
+        doc["to"] = json!("any-llm");
+        assert!(validate_request(&doc).is_err(), "group with a note");
+        doc["deliveredVia"] = json!("ZenohMessage");
+        validate_request(&doc).unwrap();
+        doc.as_object_mut().unwrap().remove("deliveredVia");
+        validate_request(&doc).unwrap();
+        // Request note: one named worker, sender status, no requestRef.
+        let note = json!({
+            "id": "a-20261207-1330", "from": "coordek", "to": "towerx-qwen",
+            "mode": "WhenAvailable", "expires": "PT48H", "body": "ping", "status": "Sent"
+        });
+        validate_request_note(&note).unwrap();
+        for (k, v) in [
+            ("to", json!("all-workers")),
+            ("status", json!("InProgress")),
+            ("requestRef", json!("Agents/Requests/2026-12/a.md")),
+        ] {
+            let mut bad = note.clone();
+            bad[k] = v;
+            assert!(validate_request_note(&bad).is_err(), "{k}");
+        }
+        let mut now_expires = note.clone();
+        now_expires["mode"] = json!("Now");
+        assert!(
+            validate_request_note(&now_expires).is_err(),
+            "Now with expires"
+        );
     }
 
     #[test]

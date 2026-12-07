@@ -408,6 +408,27 @@ Zenoh session.
   `vault-events llama switch <id>` run the same code without Zenoh (no
   sender check; allowlist, quiet hours, a `flock` shared with the worker,
   and rollback still apply).
+- **Vaultgram request notes** (on by default for every worker above;
+  `VAULT_DOORBELL_NOTES=0` turns it off, `VAULT_DOORBELL_NOTE_SCAN_SECS`
+  sets the period, default 180, 30..3600). Each worker scans
+  `Agents/Requests/**/*.md` on start (after the first hub catch-up, or after
+  90 s without one), after every catch-up, every period, and about 2 s and
+  15 s after a sample on `vault/notes/Agents/Requests/**`. An open request
+  is a note with `to:` equal to the worker id, `status: Sent`, and no
+  `Agents/Results/YYYY-MM/<id>.md`. The worker claims it by creating that
+  result note with `status: InProgress` (through the same named-writer
+  claim path as `vault-events write --as <worker>`, never replacing an
+  existing file), runs it exactly like a Zenoh request (same runner,
+  approval and trusted-sender rules, one job at a time, `timeout`), then
+  rewrites only its own InProgress note to `Done`, `Blocked` or `Error` with
+  `worker`, `requestRef` and, when useful, `reason`. It never edits the
+  request note. `WhenAvailable` notes past `ts + expires` and `Now` notes
+  past `ts + timeout` are left for the sender to mark. A request id that
+  already came over `vault/request/<worker>` runs once; if that run left no
+  result note (for example `Rejected`), the note is closed as `Blocked`.
+  A note addressed to the worker that fails `request-note.schema.json` is
+  claimed with `Error`. Group targets (`any-*`, `all-*`) stay Zenoh-only.
+  Spec: vault `Notes/Vaultgram.md`; schemas from vault-ontology 77eacfa.
 - **Callback bridge** (`VAULT_DOORBELL_BRIDGE=1` in the same file): intended
   for the box hub (the agent will also try to start it). A file lock on
   `~/.local/share/vault-doorbell/bridge.lock` lets only one of them run it.

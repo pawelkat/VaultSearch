@@ -106,6 +106,8 @@ pub struct AgentCore {
     /// Files larger than this are published as blob references (no content).
     pub inline_max: u64,
     pub chunk_size: u64,
+    /// Called after each successful hub catch-up (Vaultgram note scan).
+    pub on_caught_up: Vec<Arc<vault_doorbell::NoteTrigger>>,
     dirty: bool,
 }
 
@@ -124,6 +126,7 @@ impl AgentCore {
             seeding: false,
             inline_max: blob::DEFAULT_INLINE_MAX,
             chunk_size: blob::DEFAULT_CHUNK_SIZE,
+            on_caught_up: Vec::new(),
             dirty: false,
         }
     }
@@ -1107,7 +1110,12 @@ async fn catch_up_or_schedule(
 ) -> (u32, Option<Duration>) {
     let t0 = std::time::Instant::now();
     match catch_up(core, link, timeout).await {
-        Ok(true) => (0, None),
+        Ok(true) => {
+            for trigger in &core.on_caught_up {
+                trigger.caught_up();
+            }
+            (0, None)
+        }
         Ok(false) => {
             let n = failures + 1;
             let wait = catchup_backoff(n, normal);
@@ -1301,6 +1309,79 @@ impl vault_doorbell::NoteWriter for AgentNoteWriter {
         }
         Ok(())
     }
+
+    fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        match VaultFs::new(&self.vault, self.max_bytes).read(rel).ok()? {
+            Disk::Present { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn exists(&self, rel: &str) -> bool {
+        VaultFs::new(&self.vault, self.max_bytes)
+            .abs(rel)
+            .map(|abs| std::fs::symlink_metadata(abs).is_ok())
+            .unwrap_or(false)
+    }
+
+    fn list_md(&self, dir: &str) -> Vec<String> {
+        let Ok(abs) = VaultFs::new(&self.vault, self.max_bytes).abs(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        vault_doorbell::walk_md(&abs, dir, &mut out, 0);
+        out.retain(|rel| is_synced_path(rel));
+        out.sort();
+        out
+    }
+
+    fn modified(&self, rel: &str) -> Option<std::time::SystemTime> {
+        let abs = VaultFs::new(&self.vault, self.max_bytes).abs(rel).ok()?;
+        std::fs::symlink_metadata(abs).ok()?.modified().ok()
+    }
+
+    /// Rewrite this worker's own InProgress claim (Vaultgram), through the
+    /// same claim path as `write_new`.
+    fn replace_own(&self, rel: &str, bytes: &[u8], writer: &str) -> Result<(), String> {
+        if !is_result_note(rel) || !is_synced_path(rel) {
+            return Err("result path is not a result note".into());
+        }
+        if !claims::valid_writer_name(writer) {
+            return Err("writer name is not allowed".into());
+        }
+        if bytes.len() as u64 > self.max_bytes {
+            return Err("result note is too large".into());
+        }
+        let fs = VaultFs::new(&self.vault, self.max_bytes);
+        let current = match fs.read(rel) {
+            Ok(Disk::Present { bytes, .. }) => bytes,
+            _ => return Err("result note is missing".into()),
+        };
+        let text = String::from_utf8_lossy(&current);
+        if !vault_doorbell::owned_in_progress(&text, writer) {
+            return Err("result note is not this worker's InProgress claim".into());
+        }
+        let sha = sha256_hex(bytes);
+        claims::put(
+            &self.claims,
+            &claims::Claim {
+                path: rel.to_string(),
+                sha256: sha.clone(),
+                writer: writer.to_string(),
+                ts_ms: now_ms(),
+            },
+        )
+        .map_err(|err| format!("could not record the writer claim: {err}"))?;
+        if let Err(err) = fs.write_atomic(rel, bytes) {
+            let _ = claims::take(&self.claims, rel, Some(&sha), u64::MAX);
+            return Err(format!("could not write the result note: {err}"));
+        }
+        Ok(())
+    }
+
+    fn can_scan(&self) -> bool {
+        true
+    }
 }
 
 /// `Agents/Results/YYYY-MM/<id>.md`
@@ -1425,6 +1506,10 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             None
         }
     };
+    // Vaultgram: each catch-up wakes the workers' request-note scan.
+    if let Some(handles) = &_doorbell {
+        core.on_caught_up = handles.iter().map(|h| h.note_trigger()).collect();
+    }
     // Callback bridge: VAULT_DOORBELL_BRIDGE=1. A lock keeps only one of
     // the hub or this agent running it. A failure must not stop sync.
     let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {
@@ -2336,6 +2421,61 @@ mod tests {
         assert_eq!(catchup_backoff(4, normal), Duration::from_secs(30));
         assert_eq!(catchup_backoff(5, normal), normal);
         assert_eq!(catchup_backoff(0, normal), normal);
+    }
+
+    #[test]
+    fn doorbell_writer_rewrites_only_its_own_in_progress_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let claims_dir = tmp.path().join("claims");
+        std::fs::create_dir_all(vault.join("Agents/Requests/2026-12")).unwrap();
+        std::fs::write(
+            vault.join("Agents/Requests/2026-12/r-20261207-1330.md"),
+            "---\nid: r\n---\n",
+        )
+        .unwrap();
+        std::fs::write(vault.join("Agents/Requests/2026-12/.hidden.md"), "x").unwrap();
+        let writer = AgentNoteWriter {
+            vault: vault.clone(),
+            claims: claims_dir.clone(),
+            max_bytes: 1 << 20,
+        };
+        assert!(writer.can_scan());
+        assert_eq!(
+            writer.list_md("Agents/Requests"),
+            vec!["Agents/Requests/2026-12/r-20261207-1330.md".to_string()]
+        );
+        let rel = "Agents/Results/2026-12/r-20261207-1330.md";
+        let claim =
+            "---\nid: r-20261207-1330\nworker: towerx-qwen\nstatus: InProgress\n---\n\nworking\n";
+        writer
+            .write_new(rel, claim.as_bytes(), "towerx-qwen")
+            .unwrap();
+        assert!(writer.exists(rel));
+        assert!(writer.replace_own(rel, b"x", "nitro5-qwen").is_err());
+        let done = "---\nid: r-20261207-1330\nworker: towerx-qwen\nstatus: Done\n---\n\npong\n";
+        writer
+            .replace_own(rel, done.as_bytes(), "towerx-qwen")
+            .unwrap();
+        assert_eq!(writer.read(rel).unwrap(), done.as_bytes());
+        assert_eq!(
+            claims::peek(&claims_dir, rel).unwrap().sha256,
+            sha256_hex(done.as_bytes())
+        );
+        assert!(
+            writer.replace_own(rel, b"again", "towerx-qwen").is_err(),
+            "Done is final"
+        );
+        assert!(
+            writer
+                .replace_own(
+                    "Agents/Requests/2026-12/r-20261207-1330.md",
+                    b"x",
+                    "towerx-qwen"
+                )
+                .is_err(),
+            "never a request note"
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod duration;
 mod keys;
 mod llama;
 mod model;
+mod notes;
 mod plan;
 mod policy;
 mod result;
@@ -38,10 +39,17 @@ pub use llama::{
     LlamaOp, LlamaSwitch, ModelEntry, QuietHours, Selected,
 };
 pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
-pub use result::{NoteWriter, SharedWriter};
+pub use notes::{frontmatter, result_status, NoteJob, REQUESTS_DIR};
+pub use result::{owned_in_progress, walk_md, DirNoteWriter, NoteWriter, SharedWriter};
 pub use runner::{RunError, Runner};
-pub use validate::{validate_callback, validate_request, validate_worker};
-pub use worker::{list_workers, put_request, spawn, wait_callback, Handle, WorkerSight};
+pub use validate::{
+    validate_callback, validate_request, validate_request_note, validate_result_note,
+    validate_worker,
+};
+pub use worker::{
+    list_workers, put_request, spawn, wait_callback, Handle, NoteTrigger, WorkerSight,
+    REQUEST_NOTES_KEY,
+};
 
 use std::sync::Arc;
 

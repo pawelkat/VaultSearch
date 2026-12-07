@@ -84,6 +84,7 @@ async fn worker_runs_one_request_and_blocks_unapproved_sudo() {
         proxy_url: "http://127.0.0.1:8082".into(),
         state_dir: tmp.path().to_path_buf(),
         default_timeout: Duration::from_secs(180),
+        note_scan: None,
     };
     let writer = Arc::new(DirWriter(vault.clone()));
     let _worker = spawn(worker_session, settings, runner, writer)

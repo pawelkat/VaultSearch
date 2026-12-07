@@ -38,6 +38,10 @@
     "callback": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#callbackBot"
     },
+    "deliveredVia": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#deliveredVia",
+      "@type": "@vocab"
+    },
     "expires": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#expires",
       "@type": "xsd:duration"
@@ -77,6 +81,12 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#timestamp",
       "@type": "xsd:dateTime"
     },
+    "requestRef": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#requestRef"
+    },
+    "worker": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#resultWorker"
+    },
     "Worker": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#Worker",
       "@context": {
@@ -97,6 +107,15 @@
     },
     "DoorbellRequestRecord": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#DoorbellRequestRecord",
+      "@context": {
+        "status": {
+          "@id": "https://pawelkat.github.io/vault-ontology/ns#requestStatus",
+          "@type": "@vocab"
+        }
+      }
+    },
+    "DoorbellResultNote": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#DoorbellResultNote",
       "@context": {
         "status": {
           "@id": "https://pawelkat.github.io/vault-ontology/ns#requestStatus",
