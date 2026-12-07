@@ -704,9 +704,17 @@ fn bash_rule_rejected(inner: &str) -> bool {
     bare == "sudo" || bare == "rm"
 }
 
+/// Used when `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` is unset. An explicit
+/// value replaces this list completely. An explicit empty value means nobody.
+const DEFAULT_GROK_TRUSTED: &[&str] = &["koder", "grok-bot", "ontek", "embruster"];
+
 fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
     let Some(text) = text else {
-        return Ok(vec!["koder".into()]);
+        return Ok(DEFAULT_GROK_TRUSTED
+            .iter()
+            .copied()
+            .map(str::to_string)
+            .collect());
     };
     let mut out = Vec::new();
     for part in text.split(',') {
@@ -898,7 +906,15 @@ mod tests {
         assert_eq!(grok.workdir, "/tmp/grok-work");
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
         assert_eq!(grok.max_turns_approved, 30);
-        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert_eq!(
+            grok.trusted_senders,
+            vec![
+                "koder".to_string(),
+                "grok-bot".to_string(),
+                "ontek".to_string(),
+                "embruster".to_string(),
+            ]
+        );
         assert!(grok.allow_dirs.is_empty());
         assert!(grok.allow_rules.is_empty());
         assert!(grok.settings.proxy_url.is_empty());
@@ -912,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_defaults_are_thirty_minutes_thirty_turns_and_koder() {
+    fn grok_defaults_are_thirty_minutes_thirty_turns_and_the_sender_list() {
         let mut map = qwen_map();
         map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
         map.insert(
@@ -923,7 +939,15 @@ mod tests {
         let grok = host.grok.unwrap();
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
         assert_eq!(grok.max_turns_approved, 30);
-        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert_eq!(
+            grok.trusted_senders,
+            vec![
+                "koder".to_string(),
+                "grok-bot".to_string(),
+                "ontek".to_string(),
+                "embruster".to_string(),
+            ]
+        );
         assert!(grok.allow_rules.is_empty());
 
         map.insert("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED".into(), "8".into());
@@ -950,6 +974,19 @@ mod tests {
             vec!["koder".to_string(), "grok-bot".to_string()]
         );
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
+
+        let mut empty = map.clone();
+        empty.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "".into());
+        assert!(
+            host_from(&empty)
+                .unwrap()
+                .unwrap()
+                .grok
+                .unwrap()
+                .trusted_senders
+                .is_empty(),
+            "an explicit empty list means nobody"
+        );
 
         map.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "Koder".into());
         let host = host_from(&map).unwrap().unwrap();
