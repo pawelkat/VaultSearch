@@ -9,12 +9,82 @@ use tokio::task::JoinHandle;
 use vault_events::ack::AckStatus;
 use vault_events::{agent, claims, event, hub, net};
 
+/// A loopback port nobody else is using. Ports come from a range below the
+/// OS's ephemeral range (`ip_local_port_range` starts at 32768), so another
+/// test's outgoing connection can never be handed the port between the check
+/// here and the hub's `bind`. A per-process offset and a counter keep tests
+/// (and parallel test binaries) apart; the bind check skips a port that is
+/// taken anyway.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const LOW: u16 = 16_000;
+    const SPAN: u16 = 14_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() * 131 % SPAN as u32) as u16;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = LOW + (start + n) % SPAN;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// A client session to the hub at `port`, retried until it opens.
+async fn open_client(port: u16) -> zenoh::Session {
+    let t = Instant::now();
+    loop {
+        let cfg = net::client_config(&[format!("tcp/127.0.0.1:{port}")]).unwrap();
+        match zenoh::open(cfg).await {
+            Ok(s) => return s,
+            Err(e) => assert!(t.elapsed() < T, "no hub session on port {port}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until the hub on `port` answers its presence query. The hub declares
+/// that queryable after the note, index and history ones, so everything a
+/// test asks next is served.
+async fn hub_ready(port: u16) {
+    let s = open_client(port).await;
+    let t = Instant::now();
+    while vault_events::presence::fetch_hub_presence(&s, "test", Duration::from_secs(3))
+        .await
+        .is_none()
+    {
+        assert!(t.elapsed() < T, "hub on port {port} never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.close().await.unwrap();
+}
+
+/// Wait until every device in `devices` is online at the hub on `port`.
+async fn agents_online(port: u16, devices: &[&str]) {
+    let s = open_client(port).await;
+    let t = Instant::now();
+    loop {
+        let peers = hub_peers(&s).await;
+        if devices
+            .iter()
+            .all(|d| peers.iter().any(|p| p.device == *d && p.online))
+        {
+            break;
+        }
+        assert!(t.elapsed() < T, "{devices:?} never came online: {peers:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.close().await.unwrap();
+}
+
+/// Wait until `port` can be bound again, i.e. the previous hub's listener is
+/// gone, before a test starts the next hub on it.
+async fn port_released(port: u16) {
+    let t = Instant::now();
+    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(t.elapsed() < T, "port {port} was never released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 struct Running {
@@ -44,6 +114,7 @@ fn start_hub_connecting(data: &Path, port: u16, connect: Vec<String>) -> Running
         backup_interval: Duration::from_secs(60),
         backup_dry_run: true,
         transfer: Default::default(),
+        host_doorbell: false,
     };
     let task = tokio::spawn(async move {
         hub::run(opts, Some(rx)).await.expect("hub");
@@ -96,6 +167,7 @@ fn start_agent_opts(
         caps_search_socket: std::env::temp_dir().join("vault-search-test.sock"),
         caps_model_env: None,
         caps_allowlist: None,
+        host_doorbell: false,
     };
     let task = tokio::spawn(async move {
         agent::run(opts, Some(rx)).await.expect("agent");
@@ -164,10 +236,10 @@ async fn hub_and_two_agents() {
     }
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     let a = start_agent(&va, &sa, "dev-a", port);
     let mut b = start_agent(&vb, &sb, "dev-b", port);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["dev-a", "dev-b"]).await;
 
     // 1. Edit on A arrives on B.
     std::fs::write(va.join("Notes/x.md"), "hello from A\n").unwrap();
@@ -272,8 +344,9 @@ async fn hub_and_two_agents() {
     b.stop().await;
     a.stop().await;
     hub.stop().await;
+    port_released(port).await;
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     assert_eq!(hub_version(port, "Notes/shared.md").await, Some(2));
     assert_eq!(hub_version(port, "Notes/x.md").await, Some(3));
     hub.stop().await;
@@ -316,11 +389,19 @@ async fn writer_cause_and_history() {
     );
     std::fs::create_dir_all(va.join("Notes")).unwrap();
     std::fs::create_dir_all(&marker).unwrap();
+    // A fresh agent labels what it finds on its first scan `seed`. This note
+    // tells the test when that scan is over: the hub has it.
+    std::fs::write(va.join("Notes/seed.md"), "seed\n").unwrap();
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     let a = start_agent_with(&va, &sa, "dev-a", port, Some(marker.clone()));
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["dev-a"]).await;
+    let t = Instant::now();
+    while hub_version(port, "Notes/seed.md").await.is_none() {
+        assert!(t.elapsed() < T, "the first scan never reached the hub");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // 1. An unknown program edits the note: dev-a/external.
     std::fs::write(va.join("Notes/w.md"), "v1\n").unwrap();
@@ -374,8 +455,9 @@ async fn writer_cause_and_history() {
     // 5. History survives a hub restart (append-only file).
     a.stop().await;
     hub.stop().await;
+    port_released(port).await;
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     assert_eq!(history(port, "Notes/w.md").await.len(), 3);
     hub.stop().await;
 }
@@ -425,11 +507,11 @@ async fn large_file_travels_in_chunks() {
     }
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     let big_max = 16 << 20;
     let a = start_agent_opts(&va, &p("state-a"), "nitro5", port, None, big_max);
     let b = start_agent_opts(&vb, &p("state-b"), "s24", port, None, big_max);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["nitro5", "s24"]).await;
 
     let photo = photo_bytes(7_000_000, 42);
     let sha = event::sha256_hex(&photo);
@@ -525,11 +607,11 @@ async fn large_files_cross_a_plain_router_both_ways() {
         .await
         .unwrap();
     let hub = start_hub_connecting(&hub_dir, hport, vec![format!("tcp/127.0.0.1:{rport}")]);
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    hub_ready(hport).await;
     let big_max = 16 << 20;
     let a = start_agent_opts(&va, &p("state-box"), "box", hport, None, big_max);
     let b = start_agent_opts(&vb, &p("state-towerx"), "towerx", rport, None, big_max);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    agents_online(hport, &["box", "towerx"]).await;
 
     let up = photo_bytes(7_000_000, 7);
     let up_sha = event::sha256_hex(&up);
@@ -537,7 +619,7 @@ async fn large_files_cross_a_plain_router_both_ways() {
     std::fs::write(vb.join("Daily/towerx.jpg"), &up).unwrap();
     wait_for(
         "7 MB towerx -> router -> hub -> box",
-        Duration::from_secs(30),
+        Duration::from_secs(90),
         || sha_of(&va.join("Daily/towerx.jpg")).as_deref() == Some(up_sha.as_str()),
     )
     .await;
@@ -549,13 +631,17 @@ async fn large_files_cross_a_plain_router_both_ways() {
     std::fs::write(va.join("Daily/box.jpg"), &down).unwrap();
     wait_for(
         "5 MB box -> hub -> router -> towerx",
-        Duration::from_secs(30),
+        Duration::from_secs(90),
         || sha_of(&vb.join("Daily/box.jpg")).as_deref() == Some(down_sha.as_str()),
     )
     .await;
     let down_t = t1.elapsed();
     eprintln!("through the router: up {up_t:?}, down {down_t:?}");
-    assert!(up_t < Duration::from_secs(15) && down_t < Duration::from_secs(15));
+    // Guards against falling back to the receiver's `hub_wait` (30 s by
+    // default) before pulling from the sender. Generous: a loaded machine
+    // makes the copy slower, never a full `hub_wait` slower.
+    let hub_wait = vault_events::blob::TransferOpts::default().hub_wait;
+    assert!(up_t < hub_wait && down_t < hub_wait);
     assert_eq!(
         sha_of(&hub_dir.join("blobs").join(&up_sha)).as_deref(),
         Some(up_sha.as_str())
@@ -569,7 +655,11 @@ async fn large_files_cross_a_plain_router_both_ways() {
     for v in [&va, &vb] {
         assert!(conflict_copies(&v.join("Daily")).is_empty());
     }
-    assert!(all_files(&p("state-towerx").join("partial")).is_empty());
+    // Part files go away once the file is applied, a moment after it shows up.
+    wait_for("no part files left on towerx", T, || {
+        all_files(&p("state-towerx").join("partial")).is_empty()
+    })
+    .await;
 
     b.stop().await;
     a.stop().await;
@@ -591,7 +681,7 @@ async fn presence_and_requester_identity() {
     let tmp = tempfile::tempdir().unwrap();
     let port = free_port();
     let hub = start_hub(&tmp.path().join("hub"), port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
 
     // A spy answering the index key too: records the `from` it is asked with.
     let s = zenoh::open(net::client_config(&[format!("tcp/127.0.0.1:{port}")]).unwrap())
@@ -721,10 +811,10 @@ async fn transfer_acks_and_who() {
     std::fs::create_dir_all(vb.join("Notes")).unwrap();
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     let a = start_agent(&va, &sa, "dev-a", port);
     let b = start_agent(&vb, &sb, "dev-b", port);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["dev-a", "dev-b"]).await;
 
     let body = "ack me please\n";
     std::fs::write(va.join("Notes/ack.md"), body).unwrap();
@@ -745,8 +835,9 @@ async fn transfer_acks_and_who() {
     a.stop().await;
     b.stop().await;
     hub.stop().await;
+    port_released(port).await;
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub_ready(port).await;
     let r = who_reply(port, "Notes/ack.md").await.unwrap();
     let mut names: Vec<_> = r.acks.iter().map(|a| a.device.as_str()).collect();
     names.sort();
@@ -812,13 +903,14 @@ async fn agent_catches_up_when_hub_restarts() {
         .await
         .unwrap();
     let hub = start_hub_connecting(&hub_dir, hport, vec![format!("tcp/127.0.0.1:{rport}")]);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    hub_ready(hport).await;
     let b = start_agent(&vb, &sb, "towerx", rport);
     wait_for("Notes/one.md first catch-up", T, || {
         read(vb.join("Notes/one.md")).as_deref() == Some("one\n")
     })
     .await;
     hub.stop().await;
+    port_released(hport).await;
     let second = event::NoteEvent::put("Notes/two.md", b"two\n".to_vec(), "box", 1, None, 2);
     {
         let mut store = vault_events::store::HubStore::open(&hub_dir).unwrap();
@@ -845,11 +937,11 @@ async fn file_over_eight_mib_round_trips() {
     }
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    hub_ready(port).await;
     let cap = vault_events::vault::DEFAULT_MAX_BYTES;
     let a = start_agent_opts(&va, &p("state-a"), "box", port, None, cap);
     let b = start_agent_opts(&vb, &p("state-b"), "towerx", port, None, cap);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["box", "towerx"]).await;
     let bytes = photo_bytes(20_000_000, 20);
     let sha = event::sha256_hex(&bytes);
     std::fs::write(va.join("Daily/big.bin"), &bytes).unwrap();
@@ -881,10 +973,10 @@ async fn catch_up_does_not_conflict_on_stale_ancestor() {
     }
     let port = free_port();
     let hub = start_hub(&hub_dir, port);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    hub_ready(port).await;
     let a = start_agent(&va, &sa, "box", port);
     let b = start_agent(&vb, &sb, "towerx", port);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    agents_online(port, &["box", "towerx"]).await;
     std::fs::write(va.join("Notes/story.md"), "v1\n").unwrap();
     wait_for("B has v1", T, || {
         read(vb.join("Notes/story.md")).as_deref() == Some("v1\n")

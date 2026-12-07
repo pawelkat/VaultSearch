@@ -21,10 +21,32 @@ struct Rig {
 fn write_script(path: &Path, state: &Path) {
     let s = state.display();
     let text = format!(
-        "#!/bin/sh\necho \"$2 $3\" >> {s}/log\ncase \"$2\" in\n  stop) [ -f {s}/stuck ] || rm -f {s}/running ;;\n  start) [ -f {s}/nostart ] && exit 1; touch {s}/running ;;\n  is-active) [ -f {s}/running ] || exit 3 ;;\nesac\nexit 0\n"
+        "#!/bin/sh\n[ \"$1\" = __probe ] && exit 0\necho \"$2 $3\" >> {s}/log\ncase \"$2\" in\n  stop) [ -f {s}/stuck ] || rm -f {s}/running ;;\n  start) [ -f {s}/nostart ] && exit 1; touch {s}/running ;;\n  is-active) [ -f {s}/running ] || exit 3 ;;\nesac\nexit 0\n"
     );
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `exec` fails with ETXTBSY ("text file busy") while any process still has
+    // the file open for writing. Tests run in parallel threads, and a child
+    // another test forks between our `write` and `close` inherits our write
+    // descriptor until it execs. Run the script once (a no-op probe that logs
+    // nothing) and retry until it starts, so no test runs into that window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::process::Command::new(path).arg("__probe").status() {
+            Ok(status) => {
+                assert!(status.success());
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the fake systemctl stayed busy"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("cannot run the fake systemctl: {e}"),
+        }
+    }
 }
 
 /// Answers like llama-server, driven by the env file and the `running`
@@ -250,13 +272,16 @@ async fn a_unit_that_will_not_stop_is_never_started_with_a_second_model() {
         .run("switch gemma", Some(true), "koder")
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        RunError::Partial {
-            reason: "llama-server is still active after stop",
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            err,
+            RunError::Partial {
+                reason: "llama-server is still active after stop",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     assert_eq!(std::fs::read(&rig.env).unwrap(), before);
     assert!(!log(&rig).iter().any(|l| l.starts_with("start")));
 }
@@ -509,6 +534,13 @@ async fn a_held_lock_refuses_a_second_switch() {
         Err(RunError::Rejected("another model switch is running"))
     );
     assert!(log(&rig).is_empty());
+    // Unlock explicitly. Closing the descriptor is not enough here: the test
+    // binary runs other tests that spawn the fake `systemctl`, and a child
+    // forked while this descriptor was open holds a duplicate of the open
+    // file description (so of the lock) until it execs. `LOCK_UN` releases
+    // the lock for every duplicate at once.
+    // SAFETY: test-owned descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     drop(lock);
     rig.switch
         .run("switch gemma", Some(true), "koder")

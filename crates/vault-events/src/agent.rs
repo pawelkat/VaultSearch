@@ -832,6 +832,10 @@ pub struct AgentOpts {
     pub caps_model_env: Option<PathBuf>,
     /// `LlamaSwitch` allowlist read by the caps probe (`availableModel`).
     pub caps_allowlist: Option<PathBuf>,
+    /// Start the doorbell workers and the callback bridge from this host's
+    /// doorbell config (`VAULT_DOORBELL_*`, `config.env`). The binary sets
+    /// `true`. Tests set `false` so the host's config cannot leak into them.
+    pub host_doorbell: bool,
 }
 
 /// The agent's network side: session, outgoing blob cache, chunk settings.
@@ -1531,14 +1535,17 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         claims: claims::claims_dir(&opts.state_dir),
         max_bytes: opts.max_bytes,
     });
-    let _doorbell =
+    let _doorbell = if !opts.host_doorbell {
+        None
+    } else {
         match vault_doorbell::start(&session, doorbell_writer, &net::doorbell_build()).await {
             Ok(handle) => handle,
             Err(e) => {
                 tracing::warn!("doorbell module not started: {e}");
                 None
             }
-        };
+        }
+    };
     // Vaultgram: each catch-up wakes the workers' request-note scan.
     if let Some(handles) = &_doorbell {
         core.on_caught_up = handles.iter().map(|h| h.note_trigger()).collect();
@@ -1581,11 +1588,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     };
     // Callback bridge: VAULT_DOORBELL_BRIDGE=1. A lock keeps only one of
     // the hub or this agent running it. A failure must not stop sync.
-    let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            tracing::warn!("doorbell callback bridge not started: {e}");
-            None
+    let _doorbell_bridge = if !opts.host_doorbell {
+        None
+    } else {
+        match vault_doorbell::start_bridge(&session).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::warn!("doorbell callback bridge not started: {e}");
+                None
+            }
         }
     };
     // Our outgoing cache answers chunk queries on its own task, so a long

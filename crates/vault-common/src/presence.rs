@@ -58,8 +58,10 @@ impl Drop for Presence {
 /// Declare `vault/presence/<device>` (liveliness token + info queryable).
 pub async fn announce(session: &Session, info: PresenceInfo) -> Result<Presence, BoxError> {
     let k = presence_key(&info.device);
-    let token = session.liveliness().declare_token(k.clone()).await?;
-    let q = session.declare_queryable(k).complete(true).await?;
+    // Queryable first: the hub asks for the info the moment it sees the
+    // token, and a get that finds no queryable is answered with nothing.
+    let q = session.declare_queryable(k.clone()).complete(true).await?;
+    let token = session.liveliness().declare_token(k).await?;
     let body = serde_json::to_vec(&info)?;
     let task = tokio::spawn(async move {
         while let Ok(query) = q.recv_async().await {

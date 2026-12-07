@@ -32,6 +32,10 @@ pub struct HubOpts {
     pub backup_dry_run: bool,
     /// Inline limit / chunk size for the blob store and pulls.
     pub transfer: TransferOpts,
+    /// Start the callback bridge from this host's doorbell config
+    /// (`VAULT_DOORBELL_BRIDGE`). The binary sets `true`. Tests set `false`
+    /// so the host's config cannot leak into them.
+    pub host_doorbell: bool,
 }
 
 /// Store `ev` (if it wins) and log it. Returns `true` if stored.
@@ -193,11 +197,15 @@ pub async fn run(
     // Callback bridge shares this session when VAULT_DOORBELL_BRIDGE=1. A
     // lock keeps only one of the hub or the agent running it. A failure
     // must not stop the hub.
-    let _doorbell_bridge = match vault_doorbell::start_bridge(&session).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            tracing::warn!("doorbell callback bridge not started: {e}");
-            None
+    let _doorbell_bridge = if !opts.host_doorbell {
+        None
+    } else {
+        match vault_doorbell::start_bridge(&session).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::warn!("doorbell callback bridge not started: {e}");
+                None
+            }
         }
     };
     let partial_dir = opts.data_dir.join("partial");
