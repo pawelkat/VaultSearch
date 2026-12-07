@@ -110,7 +110,10 @@ fn file_path_of(graph_iri: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(v) = enc.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            if let Some(v) = enc
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -273,7 +276,12 @@ impl VaultGraph {
     pub fn file_triple_count(&self, path: String) -> Result<u64, GraphError> {
         let graph = check_iri(&file_graph_iri(&path))?;
         let mut n = 0u64;
-        for q in self.store.quads_for_pattern(None, None, None, Some(oxigraph::model::GraphNameRef::NamedNode(graph.as_ref()))) {
+        for q in self.store.quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(oxigraph::model::GraphNameRef::NamedNode(graph.as_ref())),
+        ) {
             q.map_err(err)?;
             n += 1;
         }
@@ -286,8 +294,12 @@ impl VaultGraph {
         let mut out = Vec::new();
         for g in self.store.named_graphs() {
             let g = g.map_err(err)?;
-            let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g else { continue };
-            let Some(path) = file_path_of(n.as_str()) else { continue };
+            let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g else {
+                continue;
+            };
+            let Some(path) = file_path_of(n.as_str()) else {
+                continue;
+            };
             let triples = self.file_triple_count(path.clone())?;
             out.push(FileInfo { path, triples });
         }
@@ -333,7 +345,8 @@ impl VaultGraph {
         let before = self.store.len().map_err(err)?;
         let ns = "https://pawelkat.github.io/vault-ontology/ns#";
         let graph = GraphName::NamedNode(NamedNode::new("urn:vault:file:synthetic").map_err(err)?);
-        let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").map_err(err)?;
+        let rdf_type =
+            NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").map_err(err)?;
         let event = NamedNode::new(format!("{ns}Event")).map_err(err)?;
         let at = NamedNode::new(format!("{ns}at")).map_err(err)?;
         let label = NamedNode::new("http://www.w3.org/2000/01/rdf-schema#label").map_err(err)?;
@@ -351,7 +364,12 @@ impl VaultGraph {
                 (rem % 3600) / 60,
                 rem % 60
             );
-            quads.push(Quad::new(s.clone(), rdf_type.clone(), event.clone(), graph.clone()));
+            quads.push(Quad::new(
+                s.clone(),
+                rdf_type.clone(),
+                event.clone(),
+                graph.clone(),
+            ));
             quads.push(Quad::new(
                 s.clone(),
                 at.clone(),

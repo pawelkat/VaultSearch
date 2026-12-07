@@ -131,6 +131,9 @@ pub struct GrokWorker {
     pub permission: GrokPermission,
     /// `VAULT_DOORBELL_GROK_OUTPUT` and `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS`.
     pub exec: GrokExec,
+    /// `VAULT_DOORBELL_GROK_DIAG` as the process reads it: `off` (unset or
+    /// anything but the two values below), `1` or `pong`.
+    pub diag_mode: &'static str,
 }
 
 const KEYS: &[&str] = &[
@@ -563,6 +566,7 @@ fn grok_worker(
             allow_rules,
             permission,
             exec,
+            diag_mode: diag_mode_from(file),
         }),
         None,
     )
@@ -700,9 +704,17 @@ fn bash_rule_rejected(inner: &str) -> bool {
     bare == "sudo" || bare == "rm"
 }
 
+/// Used when `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` is unset. An explicit
+/// value replaces this list completely. An explicit empty value means nobody.
+const DEFAULT_GROK_TRUSTED: &[&str] = &["koder", "grok-bot", "ontek", "embruster"];
+
 fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
     let Some(text) = text else {
-        return Ok(vec!["koder".into()]);
+        return Ok(DEFAULT_GROK_TRUSTED
+            .iter()
+            .copied()
+            .map(str::to_string)
+            .collect());
     };
     let mut out = Vec::new();
     for part in text.split(',') {
@@ -762,6 +774,20 @@ fn state_dir(file: &BTreeMap<String, String>) -> PathBuf {
     merged(file, "VAULT_DOORBELL_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share/vault-doorbell"))
+}
+
+/// The effective diagnostics mode of a resolved key map: `off` unless the
+/// value is `1` or `pong`.
+fn diag_mode_from(file: &BTreeMap<String, String>) -> &'static str {
+    match file
+        .get("VAULT_DOORBELL_GROK_DIAG")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1") => "1",
+        Some("pong") => "pong",
+        _ => "off",
+    }
 }
 
 /// `VAULT_DOORBELL_GROK_DIAG` (config file or environment): `1` logs the
@@ -880,7 +906,15 @@ mod tests {
         assert_eq!(grok.workdir, "/tmp/grok-work");
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(90));
         assert_eq!(grok.max_turns_approved, 30);
-        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert_eq!(
+            grok.trusted_senders,
+            vec![
+                "koder".to_string(),
+                "grok-bot".to_string(),
+                "ontek".to_string(),
+                "embruster".to_string(),
+            ]
+        );
         assert!(grok.allow_dirs.is_empty());
         assert!(grok.allow_rules.is_empty());
         assert!(grok.settings.proxy_url.is_empty());
@@ -894,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_defaults_are_thirty_minutes_thirty_turns_and_koder() {
+    fn grok_defaults_are_thirty_minutes_thirty_turns_and_the_sender_list() {
         let mut map = qwen_map();
         map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
         map.insert(
@@ -905,7 +939,15 @@ mod tests {
         let grok = host.grok.unwrap();
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
         assert_eq!(grok.max_turns_approved, 30);
-        assert_eq!(grok.trusted_senders, vec!["koder".to_string()]);
+        assert_eq!(
+            grok.trusted_senders,
+            vec![
+                "koder".to_string(),
+                "grok-bot".to_string(),
+                "ontek".to_string(),
+                "embruster".to_string(),
+            ]
+        );
         assert!(grok.allow_rules.is_empty());
 
         map.insert("VAULT_DOORBELL_GROK_MAX_TURNS_APPROVED".into(), "8".into());
@@ -932,6 +974,19 @@ mod tests {
             vec!["koder".to_string(), "grok-bot".to_string()]
         );
         assert_eq!(grok.settings.default_timeout, Duration::from_secs(1800));
+
+        let mut empty = map.clone();
+        empty.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "".into());
+        assert!(
+            host_from(&empty)
+                .unwrap()
+                .unwrap()
+                .grok
+                .unwrap()
+                .trusted_senders
+                .is_empty(),
+            "an explicit empty list means nobody"
+        );
 
         map.insert("VAULT_DOORBELL_GROK_TRUSTED_SENDERS".into(), "Koder".into());
         let host = host_from(&map).unwrap().unwrap();
@@ -1132,6 +1187,43 @@ mod tests {
             let host = host_from(&m).unwrap().unwrap();
             assert!(host.grok.is_none(), "{key}={bad}");
             assert!(host.grok_skip.unwrap().contains(key), "{key}={bad}");
+        }
+    }
+
+    #[test]
+    fn diag_mode_is_off_unless_it_is_1_or_pong() {
+        let mut map = qwen_map();
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_WORKDIR".into(),
+            "/tmp/grok-work".into(),
+        );
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "off"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "1".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "1"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "pong".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "pong"
+        );
+        map.insert("VAULT_DOORBELL_GROK_DIAG".into(), "Pong".into());
+        assert_eq!(
+            host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+            "pong"
+        );
+        for bad in ["", "yes", "0", "on"] {
+            map.insert("VAULT_DOORBELL_GROK_DIAG".into(), bad.into());
+            assert_eq!(
+                host_from(&map).unwrap().unwrap().grok.unwrap().diag_mode,
+                "off",
+                "{bad:?}"
+            );
         }
     }
 }

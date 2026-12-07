@@ -29,6 +29,10 @@
 //! `nCtx` is `default_generation_settings.n_ctx` from llama-server `GET /props`
 //! (TowerX, 2026-11-27: 16384). There is no recorded `maxTokensSuggest` formula,
 //! so that key is omitted.
+//!
+//! Doorbell workers that actually started append one `WorkerRuntime` node
+//! each to `@graph`. With no `--caps-endpoint`, [`serve_runtime`] publishes
+//! a document that holds only those nodes.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -530,15 +534,18 @@ pub fn n_ctx_from_props(body: &[u8]) -> Option<u64> {
 
 /// Answer `vault/caps/<device>`. The device id is the one the agent was
 /// started with, so the same binary serves TowerX and Nitro. Each query
-/// probes again. Dropping the guard stops it.
+/// probes again. `runtime` nodes, from workers that actually started, are
+/// appended to `@graph`. Dropping the guard stops it.
 pub async fn serve(
     session: &Session,
     identity: VaultCapsIdentity,
     probe: CapsProbe,
+    runtime: Vec<Value>,
 ) -> Result<CapsGuard, BoxError> {
     let key = caps_key(&identity.device);
     let queryable = session.declare_queryable(&key).complete(true).await?;
     let reply_key = key.clone();
+    let runtime_count = runtime.len();
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
             let identity = identity.clone();
@@ -546,13 +553,54 @@ pub async fn serve(
             let live = tokio::task::spawn_blocking(move || probe_vault_caps(&probe))
                 .await
                 .unwrap_or_default();
-            let body =
-                serde_json::to_vec(&vault_caps_document(&identity, &live)).unwrap_or_default();
+            let mut doc = vault_caps_document(&identity, &live);
+            append_runtime_nodes(&mut doc, &runtime);
+            let body = serde_json::to_vec(&doc).unwrap_or_default();
             // A wildcard query still comes back on this device's own key.
             let _ = query.reply(reply_key.clone(), body).await;
         }
     });
-    tracing::info!("caps queryable {key} (VaultSkill only)");
+    if runtime_count == 0 {
+        tracing::info!("caps queryable {key} (VaultSkill only)");
+    } else {
+        tracing::info!(
+            "caps queryable {key} (VaultSkill plus {runtime_count} WorkerRuntime node(s))"
+        );
+    }
+    Ok(CapsGuard { task })
+}
+
+fn append_runtime_nodes(doc: &mut Value, nodes: &[Value]) {
+    if nodes.is_empty() {
+        return;
+    }
+    if let Some(graph) = doc.get_mut("@graph").and_then(Value::as_array_mut) {
+        graph.extend(nodes.iter().cloned());
+    }
+}
+
+/// Answer `vault/caps/<device>` with only `WorkerRuntime` nodes. Used when
+/// doorbell workers are running and `--caps-endpoint` is unset. The schema
+/// allows a document that holds nothing else.
+pub async fn serve_runtime(
+    session: &Session,
+    device: &str,
+    nodes: Vec<Value>,
+) -> Result<CapsGuard, BoxError> {
+    if nodes.is_empty() {
+        return Err("no WorkerRuntime nodes to serve".into());
+    }
+    let key = caps_key(device);
+    let queryable = session.declare_queryable(&key).complete(true).await?;
+    let reply_key = key.clone();
+    let count = nodes.len();
+    let body = serde_json::to_vec(&vault_doorbell::runtime_document(&nodes)).unwrap_or_default();
+    let task = tokio::spawn(async move {
+        while let Ok(query) = queryable.recv_async().await {
+            let _ = query.reply(reply_key.clone(), body.clone()).await;
+        }
+    });
+    tracing::info!("caps queryable {key} (WorkerRuntime only, {count} node(s))");
     Ok(CapsGuard { task })
 }
 
@@ -1029,6 +1077,80 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
     }
 
     #[test]
+    fn runtime_nodes_on_a_full_provider_document_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models.toml");
+        std::fs::write(
+            &models,
+            "[[model]]\nid = \"qwen3\"\npath = \"/m/q.gguf\"\nctx = 2048\n",
+        )
+        .unwrap();
+        let map = std::collections::BTreeMap::from([
+            ("VAULT_DOORBELL_ENABLE".into(), "1".into()),
+            ("VAULT_DOORBELL_DEVICE".into(), "towerx".into()),
+            ("VAULT_DOORBELL_WORKER".into(), "towerx-qwen".into()),
+            ("VAULT_DOORBELL_RUNNER".into(), "QwenProxy".into()),
+            (
+                "VAULT_DOORBELL_PROXY".into(),
+                "http://127.0.0.1:8082".into(),
+            ),
+            ("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into()),
+            ("VAULT_DOORBELL_GROK_WORKER".into(), "towerx-grok".into()),
+            (
+                "VAULT_DOORBELL_GROK_WORKDIR".into(),
+                "/tmp/grok-work".into(),
+            ),
+            ("VAULT_DOORBELL_LLAMA_ENABLE".into(), "1".into()),
+            (
+                "VAULT_DOORBELL_LLAMA_MODELS".into(),
+                models.display().to_string(),
+            ),
+            (
+                "VAULT_DOORBELL_LLAMA_MODEL_ENV".into(),
+                dir.path().join("model.env").display().to_string(),
+            ),
+        ]);
+        let host = vault_doorbell::host_from(&map).unwrap().unwrap();
+        let build = vault_doorbell::BuildInfo::new(
+            "vault-events",
+            "0.1.0",
+            "5cc72be",
+            "5cc72be941874b82d459127a873d29b2f1440044",
+        );
+        let nodes = vault_doorbell::runtime_nodes(&host, &build);
+        assert_eq!(nodes.len(), 3);
+        let mut doc = vault_caps_document(
+            &sample(),
+            &VaultCapsLive {
+                ready: true,
+                n_ctx: Some(16384),
+                model: Some(LiveModel {
+                    id: "qwen3".into(),
+                    label: "Qwen3".into(),
+                }),
+                available: vec![AvailableModel {
+                    id: "qwen3".into(),
+                    label: "Qwen3".into(),
+                    file_name: "q.gguf".into(),
+                    ctx: 2048,
+                }],
+                launch: Some("llama-server -ngl 99 -c 16384".into()),
+            },
+        );
+        append_runtime_nodes(&mut doc, &nodes);
+        let types: Vec<&str> = doc["@graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["@type"].as_str().unwrap())
+            .collect();
+        assert!(types.contains(&"LlmChatProvider"));
+        assert!(types.contains(&"ChatModel"));
+        assert!(types.contains(&"WorkerRuntime"));
+        vault_doorbell::validate_caps(&doc).unwrap();
+    }
+
+    #[test]
     fn reads_n_ctx_from_the_towerx_props_shape() {
         let body = br#"{"n_ctx": null, "default_generation_settings": {"n_ctx": 16384}}"#;
         assert_eq!(n_ctx_from_props(body), Some(16384));
@@ -1078,7 +1200,11 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                 None,
             )
             .unwrap();
-            _guards.push(serve(&agent, identity, probe.clone()).await.unwrap());
+            _guards.push(
+                serve(&agent, identity, probe.clone(), Vec::new())
+                    .await
+                    .unwrap(),
+            );
         }
 
         let mut keys = Vec::new();

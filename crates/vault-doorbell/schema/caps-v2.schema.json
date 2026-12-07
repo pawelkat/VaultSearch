@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/caps-v2.schema.json",
+  "title": "vault/caps/<device> caps v2 (JSON-LD)",
+  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Provider nodes, optional ChatModel nodes and optional WorkerRuntime nodes. schemaVersion is helper-only. Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime node reports the effective settings of one doorbell worker (live, optional); a device without a search provider may publish only WorkerRuntime nodes. Never put secret values in a WorkerRuntime node.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "@context",
+    "schemaVersion",
+    "@graph"
+  ],
+  "properties": {
+    "@context": {
+      "oneOf": [
+        {
+          "const": "https://pawelkat.github.io/vault-ontology/context/caps-v2.jsonld"
+        },
+        {
+          "type": "object"
+        },
+        {
+          "type": "array"
+        }
+      ]
+    },
+    "schemaVersion": {
+      "const": 2
+    },
+    "@graph": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label",
+              "comment",
+              "hostedOn",
+              "providesSkill",
+              "transport",
+              "scope",
+              "accessMode"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+              },
+              "@type": {
+                "enum": [
+                  "LlmChatProvider",
+                  "EmbeddingIndexProvider"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostedOn": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "@id",
+                  "@type",
+                  "deviceId"
+                ],
+                "properties": {
+                  "@id": {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                  },
+                  "@type": {
+                    "const": "Device"
+                  },
+                  "deviceId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              },
+              "providesSkill": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "VaultSkill",
+                    "CodeSkill",
+                    "SearchSkill"
+                  ]
+                }
+              },
+              "servesModel": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+              },
+              "availableModel": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                }
+              },
+              "requiresService": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "LlamaServer",
+                    "VaultIndex",
+                    "CodeDaemon"
+                  ]
+                }
+              },
+              "endpointUrl": {
+                "type": "string",
+                "pattern": "^https?://\\S+$"
+              },
+              "transport": {
+                "enum": [
+                  "ChatProxy",
+                  "LocalIndex"
+                ]
+              },
+              "scope": {
+                "enum": [
+                  "Tailnet",
+                  "Local"
+                ]
+              },
+              "accessMode": {
+                "enum": [
+                  "ReadOnly"
+                ]
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "nCtx": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "maxTokensSuggest": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "codeRoot": {
+                "type": "string",
+                "pattern": "^/\\S+$"
+              },
+              "launchCommand": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^[^/\\n]+$"
+              },
+              "linkBase": {
+                "type": "string",
+                "format": "uri",
+                "description": "Helper-only. Vault file-link prefix. Not in the ontology, not expanded to RDF."
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "@type": {
+                      "const": "LlmChatProvider"
+                    }
+                  },
+                  "required": [
+                    "@type"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "endpointUrl",
+                    "requiresService"
+                  ],
+                  "properties": {
+                    "transport": {
+                      "const": "ChatProxy"
+                    },
+                    "requiresService": {
+                      "contains": {
+                        "const": "LlamaServer"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "@type": {
+                      "const": "EmbeddingIndexProvider"
+                    }
+                  },
+                  "required": [
+                    "@type"
+                  ]
+                },
+                "then": {
+                  "not": {
+                    "required": [
+                      "endpointUrl"
+                    ]
+                  },
+                  "properties": {
+                    "transport": {
+                      "const": "LocalIndex"
+                    },
+                    "scope": {
+                      "const": "Local"
+                    },
+                    "providesSkill": {
+                      "const": [
+                        "SearchSkill"
+                      ]
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "nCtx"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "maxTokensSuggest"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "codeRoot"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "availableModel"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "launchCommand"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "providesSkill": {
+                      "contains": {
+                        "const": "CodeSkill"
+                      }
+                    }
+                  },
+                  "required": [
+                    "providesSkill"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "codeRoot"
+                  ]
+                },
+                "else": {
+                  "not": {
+                    "required": [
+                      "codeRoot"
+                    ]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": [
+                    "maxTokensSuggest"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "nCtx"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label",
+              "hostedOn"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+              },
+              "@type": {
+                "const": "ChatModel"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostedOn": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "@id",
+                  "@type",
+                  "deviceId"
+                ],
+                "properties": {
+                  "@id": {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                  },
+                  "@type": {
+                    "const": "Device"
+                  },
+                  "deviceId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              },
+              "modelFamily": {
+                "type": "string",
+                "minLength": 1
+              },
+              "parameterSize": {
+                "type": "string",
+                "pattern": "^[0-9]+(\\.[0-9]+)?[MB]$"
+              },
+              "quantization": {
+                "type": "string",
+                "minLength": 1
+              },
+              "fileFormat": {
+                "enum": [
+                  "GGUF",
+                  "litertlm"
+                ]
+              },
+              "fileName": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              },
+              "fileSizeBytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "huggingFaceRepo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+              },
+              "configuredContext": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "modelId": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z0-9][a-z0-9._-]*$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "runtimeOf",
+              "workerId"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-[a-z0-9]+(-[a-z0-9]+)*-runtime$"
+              },
+              "@type": {
+                "const": "WorkerRuntime"
+              },
+              "runtimeOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "IRI of the Worker (vid:worker-<workerId>). The Worker node is not repeated here."
+              },
+              "workerId": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "binaryVersion": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]* [0-9]+\\.[0-9]+\\.[0-9]+(\\+[0-9a-f]{7,40})?$",
+                "description": "Build string, as on vault/presence/<device>: name, semver, +short commit."
+              },
+              "gitCommit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{7,40}$"
+              },
+              "ontologyVersion": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[0-9a-f]{7,40})?$",
+                "description": "owl:versionInfo of the embedded ontology, plus +commit of the vault-ontology copy."
+              },
+              "outputMode": {
+                "enum": [
+                  "stream-json",
+                  "plain"
+                ],
+                "description": "GrokCli only. Effective VAULT_DOORBELL_GROK_OUTPUT."
+              },
+              "diagMode": {
+                "enum": [
+                  "off",
+                  "1",
+                  "pong"
+                ],
+                "description": "GrokCli only. Effective VAULT_DOORBELL_GROK_DIAG; off when unset."
+              },
+              "finishGraceSecs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3600,
+                "description": "GrokCli only. Effective VAULT_DOORBELL_GROK_FINISH_GRACE_SECS."
+              },
+              "permissionMode": {
+                "enum": [
+                  "restricted",
+                  "full"
+                ],
+                "description": "GrokCli only. Effective VAULT_DOORBELL_GROK_PERMISSION_MODE."
+              },
+              "trustedSenders": {
+                "type": "string",
+                "pattern": "^([a-z0-9]+(-[a-z0-9]+)*(,[a-z0-9]+(-[a-z0-9]+)*)*)?$",
+                "description": "GrokCli only. Comma-separated actor ids, no spaces; empty string means none."
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

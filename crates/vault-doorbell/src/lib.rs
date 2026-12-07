@@ -26,6 +26,7 @@ mod plan;
 mod policy;
 mod result;
 mod runner;
+mod runtime;
 mod spool;
 mod validate;
 mod webhooks;
@@ -33,8 +34,8 @@ mod worker;
 
 pub use bridge::Handle as BridgeHandle;
 pub use config::{
-    config_path, grok_diag_mode, load, load_bridge, load_llama, webhooks_path, BridgeSettings,
-    Host, LlamaWorker, Settings,
+    config_path, grok_diag_mode, host_from, load, load_bridge, load_llama, webhooks_path,
+    BridgeSettings, Host, LlamaWorker, Settings,
 };
 pub use diag::{redact_env_value, report as diag_report, DiagOptions};
 pub use llama::{
@@ -45,9 +46,13 @@ pub use model::{callback_document, worker_snapshot, CONTEXT_URL};
 pub use notes::{frontmatter, result_status, NoteJob, REQUESTS_DIR};
 pub use result::{owned_in_progress, walk_md, DirNoteWriter, NoteWriter, SharedWriter};
 pub use runner::{GrokExec, RunError, Runner};
+pub use runtime::{
+    doorbell_settings_of, node_worker_id, runtime_document, runtime_line, runtime_nodes, BuildInfo,
+    DoorbellSettings, CAPS_CONTEXT_URL, CAPS_ID_BASE, ONTOLOGY_VERSION,
+};
 pub use validate::{
-    validate_callback, validate_request, validate_request_note, validate_result_note,
-    validate_worker,
+    validate_callback, validate_caps, validate_request, validate_request_note,
+    validate_result_note, validate_worker,
 };
 pub use worker::{
     list_workers, put_request, spawn, wait_callback, Handle, NoteTrigger, WorkerSight,
@@ -67,13 +72,27 @@ use zenoh::Session;
 /// `VAULT_DOORBELL_ENABLE=1` starts the Qwen worker. `VAULT_DOORBELL_GROK_ENABLE=1`
 /// also starts the Grok worker on the same session. A Grok config problem
 /// is logged and does not stop the Qwen worker.
+///
+/// Each handle carries the worker's caps v2 `WorkerRuntime` node
+/// ([`Handle::runtime`]), built from the parsed config and `build`.
 pub async fn start(
     session: &Session,
     writer: SharedWriter,
+    build: &BuildInfo,
 ) -> Result<Option<Vec<Handle>>, BoxError> {
     let Some(host) = load()? else {
         tracing::debug!("doorbell module off");
         return Ok(None);
+    };
+    let nodes = runtime_nodes(&host, build);
+    let with_node = |handle: Handle, worker_id: &str| -> Handle {
+        match nodes.iter().find(|n| node_worker_id(n) == Some(worker_id)) {
+            Some(node) => {
+                tracing::info!(target: "doorbell_runtime", "{node}");
+                handle.with_runtime(node.clone())
+            }
+            None => handle,
+        }
     };
     if let Some(reason) = &host.grok_skip {
         tracing::warn!("grok doorbell worker not started: {reason}");
@@ -83,15 +102,18 @@ pub async fn start(
         let qwen_runner = Runner::QwenProxy {
             base_url: qwen.proxy_url.clone(),
         };
-        handles.push(spawn(session.clone(), qwen, qwen_runner, Arc::clone(&writer)).await?);
+        let id = qwen.worker_id.clone();
+        let handle = spawn(session.clone(), qwen, qwen_runner, Arc::clone(&writer)).await?;
+        handles.push(with_node(handle, &id));
     }
     if let Some(reason) = &host.llama_skip {
         tracing::warn!("llama doorbell worker not started: {reason}");
     }
     if let Some(llama) = host.llama {
         let runner = Runner::LlamaSwitch(Arc::new(llama.switch));
+        let id = llama.settings.worker_id.clone();
         match spawn(session.clone(), llama.settings, runner, Arc::clone(&writer)).await {
-            Ok(handle) => handles.push(handle),
+            Ok(handle) => handles.push(with_node(handle, &id)),
             Err(err) => tracing::warn!("llama doorbell worker not started: {err}"),
         }
     }
@@ -122,8 +144,9 @@ pub async fn start(
             permission: grok.permission,
             exec: grok.exec,
         };
+        let id = grok.settings.worker_id.clone();
         match spawn(session.clone(), grok.settings, runner, writer).await {
-            Ok(handle) => handles.push(handle),
+            Ok(handle) => handles.push(with_node(handle, &id)),
             Err(err) => tracing::warn!("grok doorbell worker not started: {err}"),
         }
     }

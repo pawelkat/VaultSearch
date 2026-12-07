@@ -260,6 +260,13 @@ enum Cmd {
         #[arg(long, default_value_t = vault::DEFAULT_MAX_BYTES)]
         max_bytes: u64,
     },
+    /// Print the WorkerRuntime nodes for this host's doorbell config.
+    /// No Zenoh, no network, nothing written.
+    DoorbellSettings {
+        /// Pretty-print the runtime-only caps v2 document.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print what the grok worker's environment looks like from this
     /// process: identity, session, PATH, proxy and CA settings, resolv.conf,
     /// `grok --version`, DNS/TCP/HTTPS reachability of api.x.ai and whether
@@ -804,6 +811,32 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 }
             }
             Ok(())
+        }
+        Cmd::DoorbellSettings { json } => {
+            let Some(host) = vault_doorbell::load()? else {
+                return Err("the doorbell is off".into());
+            };
+            match vault_doorbell::doorbell_settings_of(&host, &net::doorbell_build()) {
+                vault_doorbell::DoorbellSettings::Empty { skipped } => {
+                    for reason in skipped {
+                        eprintln!("{reason}");
+                    }
+                    Err("no doorbell worker is configured".into())
+                }
+                vault_doorbell::DoorbellSettings::Ready { document, skipped } => {
+                    for reason in skipped {
+                        eprintln!("{reason}");
+                    }
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&document)?);
+                    } else if let Some(nodes) = document.get("@graph").and_then(|v| v.as_array()) {
+                        for node in nodes {
+                            println!("{}", vault_doorbell::runtime_line(node));
+                        }
+                    }
+                    Ok(())
+                }
+            }
         }
         Cmd::DoorbellDiag {
             env,

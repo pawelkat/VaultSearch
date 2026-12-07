@@ -24,12 +24,18 @@ fn query_definition_usages() {
     assert_eq!(r.vars, ["c", "l"]);
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][1], "Device");
-    let d = g.definition_of("https://pawelkat.github.io/vault-ontology/id/nitro5".into()).unwrap();
+    let d = g
+        .definition_of("https://pawelkat.github.io/vault-ontology/id/nitro5".into())
+        .unwrap();
     assert_eq!(d.rows.len(), 3);
     assert_eq!(d.rows[0][0], "urn:vault:file:t.ttl");
-    let u = g.usages("https://pawelkat.github.io/vault-ontology/ns#Device".into()).unwrap();
+    let u = g
+        .usages("https://pawelkat.github.io/vault-ontology/ns#Device".into())
+        .unwrap();
     assert_eq!(u.rows.len(), 1); // Laptop subClassOf Device
-    let p = g.usages("https://pawelkat.github.io/vault-ontology/ns#vaultNote".into()).unwrap();
+    let p = g
+        .usages("https://pawelkat.github.io/vault-ontology/ns#vaultNote".into())
+        .unwrap();
     assert_eq!(p.rows.len(), 1);
 }
 
@@ -38,7 +44,9 @@ fn bad_inputs_are_errors_not_panics() {
     let g = graph();
     assert!(g.query("SELEKT".into()).is_err());
     assert!(g.definition_of("not an iri> } DROP".into()).is_err());
-    assert!(g.load_turtle("bad.ttl".into(), "this is not turtle".into()).is_err());
+    assert!(g
+        .load_turtle("bad.ttl".into(), "this is not turtle".into())
+        .is_err());
 }
 
 #[test]
@@ -56,7 +64,11 @@ fn dated_filter_on_synthetic_events() {
 fn sha256_and_md5_functions_link() {
     // spareval pulls md-5/sha1/sha2; a mixed digest 0.10/0.11 lockfile fails to compile. Keep it honest.
     let g = graph();
-    let r = g.query("SELECT (MD5(\"a\") AS ?m) (SHA256(\"a\") AS ?s) (SHA1(\"a\") AS ?h) WHERE {}".into()).unwrap();
+    let r = g
+        .query(
+            "SELECT (MD5(\"a\") AS ?m) (SHA256(\"a\") AS ?s) (SHA1(\"a\") AS ?h) WHERE {}".into(),
+        )
+        .unwrap();
     assert_eq!(r.rows[0][0], "0cc175b9c0f1b6a831c399e269772661");
 }
 
@@ -85,14 +97,20 @@ fn load_file_counts_replaces_and_removes() {
     let g = VaultGraph::new_in_memory().unwrap();
     let r = g.load_file("Ontology/core.ttl".into(), TTL.into()).unwrap();
     assert_eq!((r.path.as_str(), r.triples), ("Ontology/core.ttl", 8));
-    g.load_file("Ontology/other.ttl".into(), TTL_B.into()).unwrap();
+    g.load_file("Ontology/other.ttl".into(), TTL_B.into())
+        .unwrap();
     let files = g.loaded_files().unwrap();
     let got: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.triples)).collect();
     assert_eq!(got, [("Ontology/core.ttl", 8), ("Ontology/other.ttl", 2)]);
     assert_eq!(g.triple_count().unwrap(), 10);
 
     // Reloading a changed file replaces its triples (no stale ones, no duplicates).
-    let r = g.load_file("Ontology/other.ttl".into(), "@prefix ex: <http://example.org/> . ex:c ex:p ex:d .".into()).unwrap();
+    let r = g
+        .load_file(
+            "Ontology/other.ttl".into(),
+            "@prefix ex: <http://example.org/> . ex:c ex:p ex:d .".into(),
+        )
+        .unwrap();
     assert_eq!(r.triples, 1);
     assert_eq!(g.file_triple_count("Ontology/other.ttl".into()).unwrap(), 1);
     assert_eq!(g.triple_count().unwrap(), 9);
@@ -110,10 +128,19 @@ fn load_file_counts_replaces_and_removes() {
 fn load_file_error_keeps_previous_version_and_reports_position() {
     let g = VaultGraph::new_in_memory().unwrap();
     g.load_file("a.ttl".into(), TTL_B.into()).unwrap();
-    let e = g.load_file("a.ttl".into(), "@prefix ex: <http://example.org/> .\nex:a ex:p .\nex:b".into()).unwrap_err();
+    let e = g
+        .load_file(
+            "a.ttl".into(),
+            "@prefix ex: <http://example.org/> .\nex:a ex:p .\nex:b".into(),
+        )
+        .unwrap_err();
     let msg = e.to_string();
     assert!(msg.contains("line 2"), "expected a line number in {msg:?}");
-    assert_eq!(g.file_triple_count("a.ttl".into()).unwrap(), 2, "failed load must not change the store");
+    assert_eq!(
+        g.file_triple_count("a.ttl".into()).unwrap(),
+        2,
+        "failed load must not change the store"
+    );
     // A never-loaded path that fails leaves no graph behind.
     assert!(g.load_file("b.ttl".into(), "nope".into()).is_err());
     assert_eq!(g.loaded_files().unwrap().len(), 1);
@@ -130,5 +157,9 @@ fn empty_file_and_odd_paths_roundtrip() {
     assert_eq!(files[0].path, odd);
     // load_turtle shares the graph naming, so its files are listed too.
     g.load_turtle("t.ttl".into(), TTL.into()).unwrap();
-    assert!(g.loaded_files().unwrap().iter().any(|f| f.path == "t.ttl" && f.triples == 8));
+    assert!(g
+        .loaded_files()
+        .unwrap()
+        .iter()
+        .any(|f| f.path == "t.ttl" && f.triples == 8));
 }
