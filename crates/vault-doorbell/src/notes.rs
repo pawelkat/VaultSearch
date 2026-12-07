@@ -334,6 +334,112 @@ fn deadline(
     }
 }
 
+pub const RESULTS_DIR: &str = "Agents/Results";
+/// After a restart, an own `InProgress` claim younger than this is left
+/// alone (clock skew, a claim made a moment before the restart).
+pub const ORPHAN_STARTUP_GRACE: Duration = Duration::from_secs(30);
+/// Past the run's deadline plus this, an own `InProgress` claim that this
+/// process is not running is an orphan.
+pub const ORPHAN_GRACE: Duration = Duration::from_secs(120);
+
+/// One of this worker's own `InProgress` claims whose run is not alive.
+#[derive(Debug, Clone)]
+pub struct Orphan {
+    pub id: String,
+    pub result_rel: String,
+    /// `worker_restart` or `orphaned`.
+    pub reason: &'static str,
+    /// The replacement note (an `Error` result).
+    pub note: String,
+}
+
+/// Find this worker's own `InProgress` result notes whose run is gone.
+///
+/// - `startup` is true for the first sweep of a process. Nothing from an
+///   earlier process is alive, so every own claim that is not in
+///   `in_flight` and older than [`ORPHAN_STARTUP_GRACE`] is an orphan,
+///   reason `worker_restart`.
+/// - Later sweeps (`startup` false) take a claim that is not in
+///   `in_flight` once `now` is past its deadline (the request's `timeout`,
+///   else `default_timeout`, capped) plus [`ORPHAN_GRACE`], reason `orphaned`.
+///
+/// A note whose `worker` is not `worker_id` is never returned, whatever
+/// its state.
+pub fn orphans(
+    store: &dyn NoteWriter,
+    worker_id: &str,
+    now: OffsetDateTime,
+    in_flight: &std::collections::HashSet<String>,
+    startup: bool,
+    default_timeout: Duration,
+) -> Vec<Orphan> {
+    let mut out = Vec::new();
+    for rel in store.list_md(RESULTS_DIR) {
+        let Some(bytes) = store.read(&rel) else {
+            continue;
+        };
+        if bytes.len() > MAX_NOTE_BYTES {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if !crate::result::owned_in_progress(&text, worker_id) {
+            continue;
+        }
+        let Some(fm) = frontmatter(&text) else {
+            continue;
+        };
+        let id = fm.get("id").and_then(Value::as_str).unwrap_or_default();
+        let stem = rel
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.strip_suffix(".md"))
+            .unwrap_or_default();
+        if id.is_empty() || id != stem || in_flight.contains(id) {
+            continue;
+        }
+        let Some(claimed) = note_time(&fm, store.modified(&rel)) else {
+            continue;
+        };
+        let reason = if startup {
+            if now < claimed + ORPHAN_STARTUP_GRACE {
+                continue;
+            }
+            "worker_restart"
+        } else {
+            let timeout = fm
+                .get("requestRef")
+                .and_then(Value::as_str)
+                .and_then(|r| store.read(r))
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| frontmatter(&t))
+                .and_then(|f| {
+                    f.get("timeout")
+                        .and_then(Value::as_str)
+                        .and_then(parse_xsd_duration)
+                })
+                .unwrap_or(default_timeout)
+                .min(MAX_TIMEOUT);
+            if now <= claimed + timeout + ORPHAN_GRACE {
+                continue;
+            }
+            "orphaned"
+        };
+        let ts = now.format(&Rfc3339).unwrap_or_default();
+        let claimed_ts = claimed.format(&Rfc3339).unwrap_or_default();
+        if let Some(note) = crate::result::render_orphaned_note(&fm, reason, &ts, &claimed_ts) {
+            out.push(Orphan {
+                id: id.to_string(),
+                result_rel: rel,
+                reason,
+                note,
+            });
+        }
+    }
+    out
+}
+
 /// Doorbell status of a finished job → result-note status.
 pub fn result_status(doorbell_status: &str) -> &'static str {
     match doorbell_status {
@@ -472,6 +578,156 @@ mod tests {
             Found::Bad(b) => assert!(b.reason.contains("schema"), "{}", b.reason),
             Found::Run(_) => panic!("group target must not run"),
         }
+    }
+
+    fn claim(id: &str, worker: &str, status: &str, ts: &str) -> String {
+        format!(
+            "---\nid: {id}\nfrom: koder\nto: {worker}\nworker: {worker}\nstatus: {status}\nts: {ts}\ngrok_session: 7fa1bb1d-82f1-4606-b5db-b2646a4baaa9\nrequestRef: Agents/Requests/2026-12/{id}.md\nbody: |\n  Reply with the single word pong.\n---\n\nClaimed by {worker}; working on it.\n"
+        )
+    }
+
+    fn orphan_ids(
+        store: &DirNoteWriter,
+        worker: &str,
+        now: &str,
+        busy: &[&str],
+        startup: bool,
+    ) -> Vec<Orphan> {
+        let in_flight = busy.iter().map(|s| s.to_string()).collect();
+        orphans(
+            store,
+            worker,
+            at(now),
+            &in_flight,
+            startup,
+            Duration::from_secs(300),
+        )
+    }
+
+    #[test]
+    fn a_restart_closes_its_own_stale_claim_and_nothing_else() {
+        let t = tempfile::tempdir().unwrap();
+        let s = DirNoteWriter {
+            root: t.path().into(),
+        };
+        let r = "Agents/Results/2026-12";
+        let old = "2026-12-07T12:00:00Z";
+        put(
+            t.path(),
+            &format!("{r}/mine-20261207-1300.md"),
+            &claim("mine-20261207-1300", "s24-grok3", "InProgress", old),
+        );
+        put(
+            t.path(),
+            &format!("{r}/young-20261207-1300.md"),
+            &claim(
+                "young-20261207-1300",
+                "s24-grok3",
+                "InProgress",
+                "2026-12-07T12:59:45Z",
+            ),
+        );
+        put(
+            t.path(),
+            &format!("{r}/busy-20261207-1300.md"),
+            &claim("busy-20261207-1300", "s24-grok3", "InProgress", old),
+        );
+        put(
+            t.path(),
+            &format!("{r}/theirs-20261207-1300.md"),
+            &claim("theirs-20261207-1300", "s24-grok", "InProgress", old),
+        );
+        put(
+            t.path(),
+            &format!("{r}/done-20261207-1300.md"),
+            &claim("done-20261207-1300", "s24-grok3", "Done", old),
+        );
+        put(
+            t.path(),
+            &format!("{r}/err-20261207-1300.md"),
+            &claim("err-20261207-1300", "s24-grok3", "Error", old),
+        );
+        let found = orphan_ids(&s, "s24-grok3", NOW, &["busy-20261207-1300"], true);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let o = &found[0];
+        assert_eq!(o.id, "mine-20261207-1300");
+        assert_eq!(o.reason, "worker_restart");
+        let fm = frontmatter(&o.note).unwrap();
+        assert_eq!(fm["status"], "Error");
+        assert_eq!(fm["reason"], "worker_restart");
+        assert_eq!(fm["worker"], "s24-grok3");
+        assert_eq!(
+            fm["requestRef"],
+            "Agents/Requests/2026-12/mine-20261207-1300.md"
+        );
+        assert_eq!(fm["body"], "Reply with the single word pong.\n");
+        crate::validate::validate_result_note(&fm).unwrap();
+        // Another worker's claim is never returned, startup or not.
+        let theirs = orphan_ids(&s, "s24-grok", NOW, &[], true);
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(theirs[0].id, "theirs-20261207-1300");
+        assert!(orphan_ids(&s, "someone-else", NOW, &[], true).is_empty());
+        assert!(orphan_ids(&s, "someone-else", "2026-12-08T13:00:00Z", &[], false).is_empty());
+    }
+
+    #[test]
+    fn a_later_sweep_waits_for_the_deadline_and_the_grace() {
+        let t = tempfile::tempdir().unwrap();
+        let s = DirNoteWriter {
+            root: t.path().into(),
+        };
+        let id = "slow-20261207-1300";
+        put(
+            t.path(),
+            &format!("Agents/Results/2026-12/{id}.md"),
+            &claim(id, "s24-grok3", "InProgress", "2026-12-07T12:00:00Z"),
+        );
+        // Default timeout 300 s, no request note: due after 12:07:00.
+        assert!(orphan_ids(&s, "s24-grok3", "2026-12-07T12:06:59Z", &[], false).is_empty());
+        let late = orphan_ids(&s, "s24-grok3", "2026-12-07T12:07:01Z", &[], false);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].reason, "orphaned");
+        // Running in this process: never an orphan.
+        assert!(orphan_ids(&s, "s24-grok3", "2026-12-07T15:00:00Z", &[id], false).is_empty());
+        // The request's own timeout counts: PT20M gives until 12:22:00.
+        put(
+            t.path(),
+            &format!("Agents/Requests/2026-12/{id}.md"),
+            &note(id, "s24-grok3", "timeout: PT20M\n"),
+        );
+        assert!(orphan_ids(&s, "s24-grok3", "2026-12-07T12:21:00Z", &[], false).is_empty());
+        assert_eq!(
+            orphan_ids(&s, "s24-grok3", "2026-12-07T12:23:00Z", &[], false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn closing_an_orphan_is_final_and_cannot_touch_a_finished_note() {
+        let t = tempfile::tempdir().unwrap();
+        let s = DirNoteWriter {
+            root: t.path().into(),
+        };
+        let id = "mine-20261207-1300";
+        let rel = format!("Agents/Results/2026-12/{id}.md");
+        put(
+            t.path(),
+            &rel,
+            &claim(id, "s24-grok3", "InProgress", "2026-12-07T12:00:00Z"),
+        );
+        let found = orphan_ids(&s, "s24-grok3", NOW, &[], true);
+        s.replace_own(&rel, found[0].note.as_bytes(), "s24-grok3")
+            .unwrap();
+        // Now Error: not an orphan again, and replace_own refuses to rewrite it.
+        assert!(orphan_ids(&s, "s24-grok3", NOW, &[], true).is_empty());
+        assert!(s
+            .replace_own(&rel, found[0].note.as_bytes(), "s24-grok3")
+            .is_err());
+        let text = std::fs::read_to_string(t.path().join(&rel)).unwrap();
+        assert!(
+            text.contains("status: Error") && text.contains("reason: worker_restart"),
+            "{text}"
+        );
     }
 
     #[test]

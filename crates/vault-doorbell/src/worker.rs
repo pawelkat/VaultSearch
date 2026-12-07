@@ -253,6 +253,7 @@ async fn scan_loop(
     let started = tokio::time::Instant::now();
     let mut fallback = Some(started + READY_FALLBACK);
     let mut again: Option<tokio::time::Instant> = None;
+    let mut first_sweep = true;
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -296,6 +297,38 @@ async fn scan_loop(
         }
         if !trigger.is_ready() {
             continue;
+        }
+        // Own claims whose run is gone (a restart, or past the deadline).
+        let sweep_live = Arc::clone(&live);
+        let in_flight = live.queued.lock().expect("queued lock").clone();
+        let startup = first_sweep;
+        first_sweep = false;
+        let orphans = tokio::task::spawn_blocking(move || {
+            notes::orphans(
+                &*sweep_live.writer,
+                &sweep_live.settings.worker_id,
+                time::OffsetDateTime::now_utc(),
+                &in_flight,
+                startup,
+                sweep_live.settings.default_timeout,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        for orphan in orphans {
+            match live.writer.replace_own(
+                &orphan.result_rel,
+                orphan.note.as_bytes(),
+                &live.settings.worker_id,
+            ) {
+                Ok(()) => tracing::warn!(
+                    id = %orphan.id,
+                    note = %orphan.result_rel,
+                    reason = orphan.reason,
+                    "vaultgram: closed an orphaned InProgress claim as Error"
+                ),
+                Err(err) => tracing::info!(id = %orphan.id, "vaultgram: orphan not closed: {err}"),
+            }
         }
         let scan_live = Arc::clone(&live);
         let found = tokio::task::spawn_blocking(move || {

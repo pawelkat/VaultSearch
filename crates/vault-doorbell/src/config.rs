@@ -150,6 +150,7 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_ALLOW_DIRS",
     "VAULT_DOORBELL_GROK_ALLOW_RULES",
     "VAULT_DOORBELL_GROK_PERMISSION_MODE",
+    "VAULT_DOORBELL_GROK_DIAG",
     "VAULT_DOORBELL_LLAMA_ENABLE",
     "VAULT_DOORBELL_LLAMA_WORKER",
     "VAULT_DOORBELL_LLAMA_MODELS",
@@ -722,6 +723,15 @@ fn state_dir(file: &BTreeMap<String, String>) -> PathBuf {
     merged(file, "VAULT_DOORBELL_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share/vault-doorbell"))
+}
+
+/// `VAULT_DOORBELL_GROK_DIAG` (config file or environment): `1` logs the
+/// startup diagnostics, `pong` also runs one real grok job.
+pub fn grok_diag_mode() -> Option<String> {
+    let file = load_env_file(&config_path()).ok()?;
+    merged(&file, "VAULT_DOORBELL_GROK_DIAG")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "1" || v == "pong")
 }
 
 pub fn config_path() -> PathBuf {

@@ -328,6 +328,21 @@ Zenoh session.
   terminal callbacks on `vault/callback/<bot>`. The request ingress key was
   chosen on TowerX and is **not yet in the vault ontology**; the worker,
   callback, and liveliness keys are. Template: `contrib/vault-doorbell.config.env.example`.
+- **Orphaned claims.** When a worker starts, each of its own `InProgress`
+  result notes that this process is not running (and that is older than 30 s)
+  is rewritten to `Error` with `reason: worker_restart`. While running, a
+  claim that outlives its deadline (the request's `timeout`, else the worker
+  default) plus 2 minutes is closed as `Error`, `reason: orphaned`. A note
+  whose `worker` is another id is never touched.
+- **Diagnostics.** `vault-events doorbell-diag [--env] [--no-net] [--pong]`
+  prints, from the calling process's own environment, what a grok job would
+  see: identity, session and tty, PATH, proxy and CA settings,
+  `/etc/resolv.conf`, `grok --version`, DNS, TCP and HTTPS reachability of
+  api.x.ai, and whether `~/.grok/auth.json` is readable (never its content).
+  `--env` adds the environment with secret-looking values redacted; `--pong`
+  runs one real job through the worker's own runner. Setting
+  `VAULT_DOORBELL_GROK_DIAG=1` (or `pong`) in `config.env` logs the same
+  report at worker start (`target: doorbell_diag`).
 - **Grok worker** (`VAULT_DOORBELL_GROK_ENABLE=1` in the same file): runner
   `GrokCli` on that session. The prompt is a temp file. Every run passes
   `--no-memory`, `--prompt-file`, and `--session-id`. It does not pass

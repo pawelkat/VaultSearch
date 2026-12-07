@@ -712,7 +712,7 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
 /// Own session: no controlling terminal, so grok cannot open /dev/tty to
 /// ask anything, and the whole process group can be killed on a timeout.
 #[cfg(unix)]
-fn detach_from_terminal(command: &mut tokio::process::Command) {
+pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
     // SAFETY: `setsid` is async-signal-safe and runs between fork and exec.
     unsafe {
         command.pre_exec(|| {

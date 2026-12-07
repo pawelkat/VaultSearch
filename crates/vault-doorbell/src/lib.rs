@@ -15,6 +15,7 @@ mod bridge;
 mod config;
 mod context;
 mod deliver;
+mod diag;
 mod duration;
 mod keys;
 mod llama;
@@ -31,9 +32,10 @@ mod worker;
 
 pub use bridge::Handle as BridgeHandle;
 pub use config::{
-    config_path, load, load_bridge, load_llama, webhooks_path, BridgeSettings, Host, LlamaWorker,
-    Settings,
+    config_path, grok_diag_mode, load, load_bridge, load_llama, webhooks_path, BridgeSettings,
+    Host, LlamaWorker, Settings,
 };
+pub use diag::{redact_env_value, report as diag_report, DiagOptions};
 pub use llama::{
     load_allowlist, model_id_ok, parse_allowlist, parse_op, read_selected, render_model_env,
     LlamaOp, LlamaSwitch, ModelEntry, QuietHours, Selected,
@@ -92,6 +94,20 @@ pub async fn start(
         }
     }
     if let Some(grok) = host.grok {
+        if let Some(mode) = config::grok_diag_mode() {
+            // Same process, same environment as every grok job.
+            let opts = DiagOptions {
+                env: false,
+                net: true,
+                pong: mode == "pong",
+                pong_timeout: grok.settings.default_timeout,
+            };
+            tokio::spawn(async move {
+                for line in diag::report(opts).await {
+                    tracing::info!(target: "doorbell_diag", "{line}");
+                }
+            });
+        }
         let runner = Runner::GrokCli {
             bin: grok.bin,
             workdir: grok.workdir,

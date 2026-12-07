@@ -257,6 +257,50 @@ pub fn render_note_with(
     out
 }
 
+/// Rewrite of a worker's own stale `InProgress` claim as `Error`: the same
+/// identity fields and request text, a new `ts`, and `reason`
+/// (`worker_restart` or `orphaned`). `None` when the old note lacks the
+/// fields a result note needs.
+pub fn render_orphaned_note(
+    fm: &serde_json::Value,
+    reason: &str,
+    ts: &str,
+    claimed_ts: &str,
+) -> Option<String> {
+    let get = |k: &str| {
+        fm.get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let mut out = String::from("---\n");
+    push_plain(&mut out, "id", get("id")?);
+    push_plain(&mut out, "from", get("from")?);
+    push_plain(&mut out, "to", get("to")?);
+    push_plain(&mut out, "worker", get("worker")?);
+    push_plain(&mut out, "status", "Error");
+    push_plain(&mut out, "ts", ts);
+    if let Some(id) = get("grok_session").filter(|id| !id.contains(char::is_whitespace)) {
+        push_plain(&mut out, "grok_session", id);
+    }
+    if let Some(path) = get("requestRef") {
+        push_plain(&mut out, "requestRef", path);
+    }
+    push_plain(&mut out, "reason", reason);
+    out.push_str("body: |\n");
+    let body = get("body").unwrap_or("(no body)");
+    for line in body.trim_end().split('\n') {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("---\n\n");
+    out.push_str(&format!(
+        "Error: {reason}\n\nThe worker claimed this request at {claimed_ts} and its run was no longer alive \
+         (the worker restarted, or the run outlived its deadline). The request was not answered.\n"
+    ));
+    Some(out)
+}
+
 fn push_plain(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push_str(": ");
