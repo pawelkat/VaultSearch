@@ -3716,6 +3716,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
+ "vault-graph",
  "vault-rclone",
  "vault-search",
 ]

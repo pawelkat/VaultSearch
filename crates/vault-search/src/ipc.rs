@@ -5,9 +5,17 @@ use crate::Hit;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
-    Search { query: String, k: Option<u32> },
+    Search {
+        query: String,
+        k: Option<u32>,
+    },
     Status,
     Reindex,
+    /// Read-only SPARQL against the in-memory vault graph. The daemon caps
+    /// the reply at 200 rows. Updates are rejected.
+    Sparql {
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -129,6 +137,21 @@ pub struct IpcResponse {
     /// Vault watch health (status only; absent from daemons without it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<IpcWatchStatus>,
+    /// SPARQL variable names (`op: sparql` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vars: Option<Vec<String>>,
+    /// SPARQL rows, each cell a string (`op: sparql` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<Vec<String>>>,
+    /// SPARQL parse + run time in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    /// Triples in the in-memory graph (status, when the graph is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_triples: Option<u64>,
+    /// Source files loaded into the graph (status, when the graph is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_files: Option<u64>,
 }
 
 /// One request/response with the default 8 second timeouts (search, status).
@@ -206,5 +229,19 @@ mod tests {
         assert!(!line.contains("hits"), "{line}");
         let back: IpcResponse = serde_json::from_str(&line).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn sparql_request_roundtrips_and_old_status_ignores_graph_fields() {
+        let req = IpcRequest::Sparql {
+            query: "SELECT * WHERE { ?s ?p ?o }".into(),
+        };
+        let line = serde_json::to_string(&req).unwrap();
+        assert!(line.contains("\"op\":\"sparql\""), "{line}");
+        let back: IpcRequest = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, req);
+        let old: IpcResponse = serde_json::from_str(r#"{"ok":true,"notes":1}"#).unwrap();
+        assert!(old.vars.is_none());
+        assert!(old.graph_triples.is_none());
     }
 }

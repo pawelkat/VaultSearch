@@ -18,6 +18,9 @@ pub fn render(socket: &Path, r: &IpcResponse) -> String {
     if let Some(v) = &r.vault {
         let _ = writeln!(s, "vault:    {v}");
     }
+    if let (Some(files), Some(triples)) = (r.graph_files, r.graph_triples) {
+        let _ = writeln!(s, "graph:    files={files} triples={triples}");
+    }
     let _ = writeln!(
         s,
         "index:    notes={} chunks={} dim={}{}",
