@@ -9,10 +9,8 @@
 //!
 //! stdout in `--output-format stream-json` is NDJSON. [`StreamOut`] follows
 //! it: the whole assistant text, and the `result` line grok writes as the
-//! last line of a run that finished. grok 1.0.92 has no `stream-json`
-//! value; its `streaming-json` mode writes `type:text` (`data`) and finishes
-//! with `type:end`. Anything that is not a JSON object is kept as plain
-//! text, so a plain-output child (or a test double) still works.
+//! last line of a run that finished. Anything that is not a JSON object is
+//! kept as plain text, so a plain-output child (or a test double) still works.
 
 use serde_json::Value;
 
@@ -92,8 +90,7 @@ pub struct StreamResult {
     pub text: String,
 }
 
-/// Follows `--output-format stream-json` or grok 1.0.92 `streaming-json`
-/// (or plain text) from stdout.
+/// Follows `--output-format stream-json` (or plain text) from stdout.
 #[derive(Default, Debug)]
 pub struct StreamOut {
     stream_json: bool,
@@ -115,8 +112,7 @@ impl StreamOut {
         }
     }
 
-    /// Returns `true` when this chunk completed the finishing line
-    /// (`result`, or grok 1.0.92 `end`).
+    /// Returns `true` when this chunk completed the finishing `result` line.
     pub fn feed(&mut self, chunk: &[u8]) -> bool {
         if !self.stream_json {
             self.keep_other(&String::from_utf8_lossy(chunk));
@@ -177,15 +173,6 @@ impl StreamOut {
                 }
                 self.push_assistant(&msg);
             }
-            // grok 1.0.92 `streaming-json`: `{"type":"text","data":"pong"}`.
-            Some("text") => {
-                let msg = obj
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .or_else(|| obj.get("text").and_then(Value::as_str))
-                    .unwrap_or_default();
-                self.push_assistant(msg);
-            }
             Some("result") => {
                 let success = obj.get("subtype").and_then(Value::as_str) == Some("success")
                     && obj.get("is_error").and_then(Value::as_bool) != Some(true);
@@ -195,15 +182,6 @@ impl StreamOut {
                     .unwrap_or_default()
                     .to_string();
                 self.result = Some(StreamResult { success, text });
-            }
-            // grok 1.0.92 finishes with `end` instead of `result`. An empty
-            // result text makes [`Self::text`] keep the `text` lines.
-            Some("end") => {
-                let success = obj.get("stopReason").and_then(Value::as_str) == Some("end_turn");
-                self.result = Some(StreamResult {
-                    success,
-                    text: String::new(),
-                });
             }
             // system, user, thinking, tool_call, usage, available_commands: not the answer.
             Some(_) => {}
@@ -332,34 +310,6 @@ mod tests {
         raw.feed(b"{\"type\":\"result\"}\nhello");
         assert_eq!(raw.text(), "{\"type\":\"result\"}\nhello");
         assert!(raw.result.is_none());
-    }
-
-    #[test]
-    fn streaming_json_text_and_end_are_the_answer_and_the_finish_signal() {
-        let mut s = StreamOut::new(true);
-        assert!(!s.feed(br#"{"type":"available_commands","commands":[]}"#));
-        assert!(!s.feed(b"\n"));
-        assert!(!s.feed(br#"{"type":"text","data":"pong"}"#));
-        assert!(!s.feed(b"\n"));
-        assert!(s.feed(
-            b"{\"type\":\"end\",\"stopReason\":\"end_turn\",\"sessionId\":\"9877d999-4109-4507-ad18-13b93a91b8da\"}\n"
-        ));
-        assert_eq!(s.text(), "pong");
-        assert_eq!(
-            s.result,
-            Some(StreamResult {
-                success: true,
-                text: String::new(),
-            })
-        );
-        // A later line does not report "just finished" again.
-        assert!(!s.feed(b"{\"type\":\"usage\"}\n"));
-
-        let mut named = StreamOut::new(true);
-        assert!(!named.feed(b"{\"type\":\"text\",\"text\":\"one\"}\n"));
-        assert!(named.feed(b"{\"type\":\"end\",\"stopReason\":\"max_turns\"}\n"));
-        assert_eq!(named.text(), "one");
-        assert!(!named.result.as_ref().unwrap().success);
     }
 
     #[test]

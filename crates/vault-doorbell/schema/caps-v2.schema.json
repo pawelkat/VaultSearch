@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pawelkat.github.io/vault-ontology/schema/caps-v2.schema.json",
   "title": "vault/caps/<device> caps v2 (JSON-LD)",
-  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Provider nodes, optional ChatModel nodes, optional WorkerRuntime nodes and an optional ZenohSession node. schemaVersion is helper-only. Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime node reports the effective settings of one doorbell worker (live, optional); a device without a search provider may publish only WorkerRuntime nodes. Never put secret values in a WorkerRuntime node. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none.",
+  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Provider nodes, optional ChatModel nodes, optional WorkerRuntime or WorkerSnapshot nodes and an optional ZenohSession node. schemaVersion is helper-only (the document format version, not a software version and not an RDF predicate). Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime or WorkerSnapshot node reports the effective settings of one doorbell worker (live, optional); WorkerSnapshot requires observedAt, WorkerRuntime does not. runsRelease names SoftwareRelease IRIs and is omitted when unknown. a device without a search provider may publish only these nodes. Never put secret values in a worker node. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -409,7 +409,11 @@
                 "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-[a-z0-9]+(-[a-z0-9]+)*-runtime$"
               },
               "@type": {
-                "const": "WorkerRuntime"
+                "enum": [
+                  "WorkerRuntime",
+                  "WorkerSnapshot"
+                ],
+                "description": "WorkerRuntime stays valid. WorkerSnapshot is the same node and requires observedAt."
               },
               "runtimeOf": {
                 "type": "string",
@@ -466,8 +470,52 @@
                 "type": "string",
                 "pattern": "^([a-z0-9]+(-[a-z0-9]+)*(,[a-z0-9]+(-[a-z0-9]+)*)*)?$",
                 "description": "GrokCli only. Comma-separated actor ids, no spaces; empty string means none."
+              },
+              "runsRelease": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/release-[a-z0-9]+(-[a-z0-9.]+)*$"
+                },
+                "description": "SoftwareRelease IRIs this worker was observed running. Omit the key when unknown. An empty array is not used."
+              },
+              "observedAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When this snapshot was taken. Required when @type is WorkerSnapshot. Optional on WorkerRuntime."
+              },
+              "snapshotOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Worker IRI. When present it is the same IRI as runtimeOf."
+              },
+              "publishedOn": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Device that published this snapshot."
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "@type": {
+                      "const": "WorkerSnapshot"
+                    }
+                  },
+                  "required": [
+                    "@type"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "observedAt"
+                  ]
+                }
+              }
+            ]
           },
           {
             "type": "object",

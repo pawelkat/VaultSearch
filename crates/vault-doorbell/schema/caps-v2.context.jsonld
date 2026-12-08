@@ -86,6 +86,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#nCtx",
       "@type": "xsd:positiveInteger"
     },
+    "observedAt": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#observedAt",
+      "@type": "xsd:dateTime"
+    },
     "ontologyVersion": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ontologyVersion"
     },
@@ -103,6 +107,10 @@
       "@type": "@vocab",
       "@container": "@set"
     },
+    "publishedOn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#publishedOn",
+      "@type": "@id"
+    },
     "quantization": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#quantization"
     },
@@ -115,6 +123,11 @@
       "@type": "@vocab",
       "@container": "@set"
     },
+    "runsRelease": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#runsRelease",
+      "@type": "@id",
+      "@container": "@set"
+    },
     "runtimeOf": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#runtimeOf",
       "@type": "@id"
@@ -125,6 +138,10 @@
     },
     "servesModel": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#servesModel",
+      "@type": "@id"
+    },
+    "snapshotOf": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#snapshotOf",
       "@type": "@id"
     },
     "transport": {
