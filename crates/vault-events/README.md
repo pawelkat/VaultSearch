@@ -273,7 +273,8 @@ vault-events agent --vault ~/Obsidian/Vault --device box \
 ```
 
 Start-up: open a Zenoh client session (retries every 10 s while the router is
-unreachable), subscribe, start the `notify` watcher, wait up to
+unreachable). `--listen` (repeatable) opens a router instead and still dials
+`--connect`. Then subscribe, start the `notify` watcher, wait up to
 `--hub-wait-secs` (30) for the hub's liveliness token on `vault/hub/presence`
 (history is on, so a token already present is seen at once), then **catch up**
 (fetch the hub index; fetch and apply every note the hub has newer, tombstones

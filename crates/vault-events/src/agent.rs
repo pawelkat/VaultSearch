@@ -802,6 +802,9 @@ pub struct AgentOpts {
     pub device: String,
     pub state_dir: PathBuf,
     pub connect: Vec<String>,
+    /// Empty keeps client mode. Non-empty opens a router that still dials
+    /// `connect`.
+    pub listen: Vec<String>,
     pub max_bytes: u64,
     pub max_delete: usize,
     pub min_files: usize,
@@ -1463,6 +1466,15 @@ pub async fn run_notes_only(
     Ok(())
 }
 
+/// Empty listen stays a client. A listen list opens a router that still dials.
+fn session_config(listen: &[String], connect: &[String]) -> Result<zenoh::Config, net::BoxError> {
+    if listen.is_empty() {
+        net::client_config(connect)
+    } else {
+        net::router_config(listen, connect)
+    }
+}
+
 /// Run the agent until `shutdown` flips to `true` (or forever).
 pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), net::BoxError> {
     let vault = opts
@@ -1492,7 +1504,8 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     }
 
     let session = loop {
-        match zenoh::open(net::client_config(&opts.connect)?).await {
+        let config = session_config(&opts.listen, &opts.connect)?;
+        match zenoh::open(config).await {
             Ok(s) => break s,
             Err(e) => {
                 tracing::warn!("cannot reach hub {:?}: {e}; retrying in 10s", opts.connect);
@@ -1501,9 +1514,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         }
     };
     tracing::info!(
-        "agent {} on {} connected to {:?}; files > {} B travel as blobs ({} B chunks)",
+        "agent {} on {} role {} listen {:?} connect {:?}; files > {} B travel as blobs ({} B chunks)",
         opts.device,
         vault.display(),
+        if opts.listen.is_empty() {
+            "client"
+        } else {
+            "router"
+        },
+        opts.listen,
         opts.connect,
         opts.transfer.inline_max,
         opts.transfer.chunk_size
@@ -1560,6 +1579,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         })
         .unwrap_or_default();
     let has_runtime = !runtime_nodes.is_empty();
+    let zenoh = crate::zenoh_caps::for_agent(&opts.device, &opts.listen, &opts.connect);
     let _caps = if let Some(identity) = &opts.caps {
         let probe = crate::caps::CapsProbe {
             llama_url: opts.caps_llama_url.clone(),
@@ -1568,7 +1588,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             model_env: opts.caps_model_env.clone(),
             allowlist: opts.caps_allowlist.clone(),
         };
-        match crate::caps::serve(&session, identity.clone(), probe, runtime_nodes).await {
+        match crate::caps::serve(
+            &session,
+            identity.clone(),
+            probe,
+            runtime_nodes,
+            zenoh.clone(),
+        )
+        .await
+        {
             Ok(guard) => Some(guard),
             Err(e) => {
                 tracing::warn!("caps queryable not declared: {e}");
@@ -1576,7 +1604,8 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             }
         }
     } else if has_runtime {
-        match crate::caps::serve_runtime(&session, &opts.device, runtime_nodes).await {
+        match crate::caps::serve_runtime(&session, &opts.device, runtime_nodes, zenoh.clone()).await
+        {
             Ok(guard) => Some(guard),
             Err(e) => {
                 tracing::warn!("caps queryable not declared: {e}");
@@ -1584,7 +1613,13 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             }
         }
     } else {
-        None
+        match crate::caps::serve_zenoh(&session, zenoh).await {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                tracing::warn!("caps queryable not declared: {e}");
+                None
+            }
+        }
     };
     // Callback bridge: VAULT_DOORBELL_BRIDGE=1. A lock keeps only one of
     // the hub or this agent running it. A failure must not stop sync.

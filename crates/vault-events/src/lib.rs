@@ -29,6 +29,7 @@ pub mod presence;
 pub mod state;
 pub mod store;
 pub mod vault;
+pub mod zenoh_caps;
 
 pub use ack::{AckReceipt, AckStatus, TransferAck};
 pub use event::{cause, ConflictInfo, NoteEvent, Stamp, FORMAT_VERSION};

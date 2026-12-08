@@ -32,7 +32,9 @@
 //!
 //! Doorbell workers that actually started append one `WorkerRuntime` node
 //! each to `@graph`. With no `--caps-endpoint`, [`serve_runtime`] publishes
-//! a document that holds only those nodes.
+//! a document that holds only those nodes. Every agent also appends one
+//! `ZenohSession` node. [`serve_zenoh`] publishes that node alone when the
+//! process has neither a search provider nor a worker.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -535,17 +537,20 @@ pub fn n_ctx_from_props(body: &[u8]) -> Option<u64> {
 /// Answer `vault/caps/<device>`. The device id is the one the agent was
 /// started with, so the same binary serves TowerX and Nitro. Each query
 /// probes again. `runtime` nodes, from workers that actually started, are
-/// appended to `@graph`. Dropping the guard stops it.
+/// appended to `@graph`, then one `ZenohSession` with the routers linked
+/// at that moment. Dropping the guard stops it.
 pub async fn serve(
     session: &Session,
     identity: VaultCapsIdentity,
     probe: CapsProbe,
     runtime: Vec<Value>,
+    zenoh: crate::zenoh_caps::ZenohStatic,
 ) -> Result<CapsGuard, BoxError> {
     let key = caps_key(&identity.device);
     let queryable = session.declare_queryable(&key).complete(true).await?;
     let reply_key = key.clone();
     let runtime_count = runtime.len();
+    let live_session = session.clone();
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
             let identity = identity.clone();
@@ -555,6 +560,8 @@ pub async fn serve(
                 .unwrap_or_default();
             let mut doc = vault_caps_document(&identity, &live);
             append_runtime_nodes(&mut doc, &runtime);
+            let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
+            crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
             let body = serde_json::to_vec(&doc).unwrap_or_default();
             // A wildcard query still comes back on this device's own key.
             let _ = query.reply(reply_key.clone(), body).await;
@@ -579,13 +586,14 @@ fn append_runtime_nodes(doc: &mut Value, nodes: &[Value]) {
     }
 }
 
-/// Answer `vault/caps/<device>` with only `WorkerRuntime` nodes. Used when
-/// doorbell workers are running and `--caps-endpoint` is unset. The schema
-/// allows a document that holds nothing else.
+/// Answer `vault/caps/<device>` with `WorkerRuntime` nodes plus the
+/// `ZenohSession`. Used when doorbell workers are running and
+/// `--caps-endpoint` is unset.
 pub async fn serve_runtime(
     session: &Session,
     device: &str,
     nodes: Vec<Value>,
+    zenoh: crate::zenoh_caps::ZenohStatic,
 ) -> Result<CapsGuard, BoxError> {
     if nodes.is_empty() {
         return Err("no WorkerRuntime nodes to serve".into());
@@ -594,13 +602,44 @@ pub async fn serve_runtime(
     let queryable = session.declare_queryable(&key).complete(true).await?;
     let reply_key = key.clone();
     let count = nodes.len();
-    let body = serde_json::to_vec(&vault_doorbell::runtime_document(&nodes)).unwrap_or_default();
+    let live_session = session.clone();
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
-            let _ = query.reply(reply_key.clone(), body.clone()).await;
+            let mut doc = vault_doorbell::runtime_document(&nodes);
+            let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
+            crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
+            let body = serde_json::to_vec(&doc).unwrap_or_default();
+            let _ = query.reply(reply_key.clone(), body).await;
         }
     });
-    tracing::info!("caps queryable {key} (WorkerRuntime only, {count} node(s))");
+    tracing::info!(
+        "caps queryable {key} (WorkerRuntime plus ZenohSession, {count} worker node(s))"
+    );
+    Ok(CapsGuard { task })
+}
+
+/// Answer `vault/caps/<device>` with only the `ZenohSession`. Used when the
+/// agent has neither a search provider nor a running doorbell worker.
+pub async fn serve_zenoh(
+    session: &Session,
+    zenoh: crate::zenoh_caps::ZenohStatic,
+) -> Result<CapsGuard, BoxError> {
+    if !crate::zenoh_caps::publishable(&zenoh) {
+        return Err("zenoh session not advertised".into());
+    }
+    let key = caps_key(&zenoh.device);
+    let queryable = session.declare_queryable(&key).complete(true).await?;
+    let reply_key = key.clone();
+    let live_session = session.clone();
+    let task = tokio::spawn(async move {
+        while let Ok(query) = queryable.recv_async().await {
+            let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
+            let doc = crate::zenoh_caps::zenoh_only_document(&zenoh, &linked);
+            let body = serde_json::to_vec(&doc).unwrap_or_default();
+            let _ = query.reply(reply_key.clone(), body).await;
+        }
+    });
+    tracing::info!("caps queryable {key} (ZenohSession only)");
     Ok(CapsGuard { task })
 }
 
@@ -1201,9 +1240,20 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
             )
             .unwrap();
             _guards.push(
-                serve(&agent, identity, probe.clone(), Vec::new())
-                    .await
-                    .unwrap(),
+                serve(
+                    &agent,
+                    identity,
+                    probe.clone(),
+                    Vec::new(),
+                    crate::zenoh_caps::ZenohStatic {
+                        device: device.into(),
+                        role: "client".into(),
+                        listen: vec![],
+                        connect: vec![listen.clone()],
+                    },
+                )
+                .await
+                .unwrap(),
             );
         }
 
@@ -1227,6 +1277,14 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                     .unwrap()
                     .to_string();
                 assert_eq!(key, caps_key(&device));
+                let session = doc["@graph"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["@type"] == "ZenohSession")
+                    .expect("ZenohSession");
+                assert_eq!(session["zenohRole"], "client");
+                assert_eq!(session["hostedOn"]["deviceId"], device);
                 keys.push(key);
             }
             keys.sort();
