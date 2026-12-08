@@ -1,9 +1,10 @@
-//! `WorkerRuntime` nodes of caps v2 (vault-ontology 1c5dbd6).
+//! `WorkerRuntime` nodes of caps v2 (vault-ontology 6b6720a).
 //!
 //! One node per doorbell worker: the settings the process is running with
 //! right now, read from the parsed host config. The same nodes go on
 //! `vault/caps/<device>` and out of `vault-events doorbell-settings --json`
-//! (the notes-only worker has no Zenoh).
+//! (the notes-only worker has no Zenoh). `@type` stays `WorkerRuntime`.
+//! A GrokCli node adds `runsRelease` when `grok --version` can be read.
 //!
 //! Rules from the ontology: report the effective value after defaults, omit
 //! what cannot be read, never `null`, never a key, token or path. Every
@@ -20,7 +21,7 @@ pub const CAPS_CONTEXT_URL: &str =
 pub const CAPS_ID_BASE: &str = "https://pawelkat.github.io/vault-ontology/id/";
 /// `owl:versionInfo` of the bundled ontology plus the vault-ontology commit
 /// the files in `schema/` were copied from. Update both on a refresh.
-pub const ONTOLOGY_VERSION: &str = "0.1.0+1c5dbd6";
+pub const ONTOLOGY_VERSION: &str = "0.1.0+6b6720a";
 
 /// What this build is. Fields the build cannot vouch for stay `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,6 +76,108 @@ fn semver_ok(text: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn parse_grok_version(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.trim();
+    let rest = line.strip_prefix("grok ")?;
+    let version = rest.split_whitespace().next()?;
+    semver_ok(version).then_some(version)
+}
+
+/// Cached `grok --version`: mtime seconds, file size, parsed semver.
+type GrokVersionHit = (Option<u64>, Option<u64>, Option<String>);
+type GrokVersionCache = std::sync::Mutex<std::collections::HashMap<String, GrokVersionHit>>;
+
+fn version_cache() -> &'static GrokVersionCache {
+    static CACHE: std::sync::OnceLock<GrokVersionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn file_stamp(bin: &str) -> (Option<u64>, Option<u64>) {
+    let Ok(meta) = std::fs::metadata(bin) else {
+        return (None, None);
+    };
+    let mtime = meta.modified().ok().and_then(|time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed| elapsed.as_secs())
+    });
+    (mtime, Some(meta.len()))
+}
+
+/// stdout and stderr of `grok --version`. `None` on failure, timeout, or
+/// empty output. The caller caches that miss until the file stamp changes.
+fn grok_version_text(bin: &str) -> Option<String> {
+    let mut child = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= std::time::Duration::from_secs(3) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut bytes);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut bytes);
+    }
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Semver from `grok --version`, cached by path plus mtime and size.
+/// `None` when the output cannot be read. The build hash is not returned.
+fn cached_grok_version(bin: &str) -> Option<String> {
+    let stamp = file_stamp(bin);
+    if let Ok(cache) = version_cache().lock() {
+        if let Some((mtime, len, version)) = cache.get(bin) {
+            if (*mtime, *len) == stamp {
+                return version.clone();
+            }
+        }
+    }
+    let version =
+        grok_version_text(bin).and_then(|text| parse_grok_version(&text).map(str::to_string));
+    if let Ok(mut cache) = version_cache().lock() {
+        cache.insert(bin.to_string(), (stamp.0, stamp.1, version.clone()));
+    }
+    version
+}
+
+fn observed_at_now() -> Option<String> {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+fn iri_local(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or(text)
+}
+
 /// The node for one worker. `grok` is only given for a `GrokCli` worker.
 fn node(settings: &Settings, build: &BuildInfo, grok: Option<&GrokWorker>) -> Value {
     let id = &settings.worker_id;
@@ -84,10 +187,19 @@ fn node(settings: &Settings, build: &BuildInfo, grok: Option<&GrokWorker>) -> Va
         json!(format!("{CAPS_ID_BASE}worker-{id}-runtime")),
     );
     out.insert("@type".into(), json!("WorkerRuntime"));
+    let worker_iri = format!("{CAPS_ID_BASE}worker-{id}");
+    out.insert("runtimeOf".into(), json!(worker_iri));
     out.insert(
-        "runtimeOf".into(),
+        "snapshotOf".into(),
         json!(format!("{CAPS_ID_BASE}worker-{id}")),
     );
+    out.insert(
+        "publishedOn".into(),
+        json!(format!("{CAPS_ID_BASE}{}", settings.device_id)),
+    );
+    if let Some(at) = observed_at_now() {
+        out.insert("observedAt".into(), json!(at));
+    }
     out.insert("workerId".into(), json!(id));
     if let Some(version) = &build.binary_version {
         out.insert("binaryVersion".into(), json!(version));
@@ -116,6 +228,12 @@ fn node(settings: &Settings, build: &BuildInfo, grok: Option<&GrokWorker>) -> Va
             "trustedSenders".into(),
             json!(grok.trusted_senders.join(",")),
         );
+        if let Some(version) = cached_grok_version(&grok.bin) {
+            out.insert(
+                "runsRelease".into(),
+                json!([format!("{CAPS_ID_BASE}release-grok-cli-{version}")]),
+            );
+        }
     }
     Value::Object(out)
 }
@@ -198,9 +316,17 @@ pub fn runtime_line(node: &Value) -> String {
             continue;
         }
         let text = match value {
-            Value::String(text) => text.clone(),
+            Value::String(text) => iri_local(text).to_string(),
             Value::Number(number) => number.to_string(),
             Value::Bool(flag) => flag.to_string(),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => iri_local(text).to_string(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
             other => other.to_string(),
         };
         parts.push(format!("{key}={text}"));
@@ -309,8 +435,10 @@ mod tests {
             }
             Value::Object(map) => {
                 for (key, item) in map {
-                    if !matches!(key.as_str(), "@id" | "runtimeOf")
-                        && item.as_str().is_some_and(|text| text.contains('/'))
+                    if !matches!(
+                        key.as_str(),
+                        "@id" | "runtimeOf" | "snapshotOf" | "publishedOn"
+                    ) && item.as_str().is_some_and(|text| text.contains('/'))
                     {
                         panic!("path in {key}: {item}");
                     }
@@ -325,6 +453,9 @@ mod tests {
         "@id",
         "@type",
         "runtimeOf",
+        "snapshotOf",
+        "publishedOn",
+        "observedAt",
         "workerId",
         "binaryVersion",
         "gitCommit",
@@ -362,6 +493,13 @@ mod tests {
         assert_eq!(grok["finishGraceSecs"], 20);
         assert_eq!(grok["permissionMode"], "restricted");
         assert_eq!(grok["trustedSenders"], "koder,grok-bot,ontek,embruster");
+        assert_eq!(grok["snapshotOf"], grok["runtimeOf"]);
+        assert_eq!(
+            grok["publishedOn"],
+            "https://pawelkat.github.io/vault-ontology/id/towerx"
+        );
+        assert!(grok["observedAt"].as_str().unwrap().contains('T'));
+        assert!(grok.get("runsRelease").is_none());
         let mut grok_keys: Vec<&str> = grok
             .as_object()
             .unwrap()
@@ -567,6 +705,45 @@ mod tests {
         assert_eq!(node["permissionMode"], "full");
         assert_eq!(node["diagMode"], "1");
         assert_eq!(node["trustedSenders"], "koder");
+        assert_no_null(node);
+    }
+
+    #[test]
+    fn grok_version_line_is_the_release_and_the_hash_is_not() {
+        assert_eq!(
+            parse_grok_version("grok 1.0.106 (f5c6f2a85b5a) [stable]\n"),
+            Some("1.0.106")
+        );
+        assert_eq!(parse_grok_version("grok 1.0.92\n"), Some("1.0.92"));
+        assert_eq!(parse_grok_version("not grok\n"), None);
+        assert_eq!(parse_grok_version(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_readable_grok_version_is_a_runs_release_and_a_failure_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("grok-ok");
+        std::fs::write(&ok, "#!/bin/sh\necho 'grok 1.0.106 (deadbeef) [stable]'\n").unwrap();
+        let bad = dir.path().join("grok-bad");
+        std::fs::write(&bad, "#!/bin/sh\nexit 2\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&ok, &bad] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut host = host_in(dir.path());
+        host.grok.as_mut().unwrap().bin = ok.display().to_string();
+        let nodes = runtime_nodes(&host, &clean_build());
+        let node = by_id(&nodes, "towerx-grok");
+        assert_eq!(
+            node["runsRelease"],
+            json!(["https://pawelkat.github.io/vault-ontology/id/release-grok-cli-1.0.106"])
+        );
+        assert!(!node["runsRelease"].to_string().contains("deadbeef"));
+        host.grok.as_mut().unwrap().bin = bad.display().to_string();
+        let nodes = runtime_nodes(&host, &clean_build());
+        let node = by_id(&nodes, "towerx-grok");
+        assert!(node.get("runsRelease").is_none());
         assert_no_null(node);
     }
 }
