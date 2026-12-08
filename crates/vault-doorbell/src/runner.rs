@@ -19,10 +19,11 @@
 //! and its process group, and returns reason `timeout` (with whatever
 //! stdout it had printed, as a [`RunError::Partial`]).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -53,9 +54,9 @@ pub struct TurnContext<'a> {
 /// How a grok child's output is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrokExec {
-    /// `--output-format stream-json` (default). Its `result` line is a
-    /// reliable "this run finished" signal. `false` is `plain`, which has
-    /// no early finish.
+    /// Read NDJSON (`stream-json`, or `streaming-json` on a grok that
+    /// rejects that token). The finishing line is the "this run finished"
+    /// signal. `false` is `plain`, which has no early finish.
     pub stream_json: bool,
     /// After the `result` line, how long grok may take to exit on its
     /// own before the run is finished and its process group is killed.
@@ -485,8 +486,100 @@ fn new_session_id() -> Result<String, RunError> {
     ))
 }
 
+/// `grok --help` lists `stream-json` as its own word. `streaming-json` does not.
+fn help_lists_stream_json(help: &str) -> bool {
+    help.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| word == "stream-json")
+}
+
+fn format_cache() -> &'static std::sync::Mutex<HashMap<String, bool>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// stdout and stderr of `grok --help`. `None` when the probe fails, times
+/// out, or prints nothing. A failure is not cached: the next run probes again.
+fn grok_help_text(bin: &str) -> Option<String> {
+    let mut child = std::process::Command::new(bin)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= Duration::from_secs(3) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut bytes);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut bytes);
+    }
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// A successful probe is cached by binary path. An empty or failed probe
+/// keeps `stream-json` and is not stored, so a later grok is probed again.
+fn grok_accepts_stream_json(bin: &str) -> bool {
+    if let Ok(cache) = format_cache().lock() {
+        if let Some(accepts) = cache.get(bin) {
+            return *accepts;
+        }
+    }
+    let Some(help) = grok_help_text(bin) else {
+        return true;
+    };
+    let accepts = help_lists_stream_json(&help);
+    if let Ok(mut cache) = format_cache().lock() {
+        cache.insert(bin.to_string(), accepts);
+    }
+    if !accepts {
+        tracing::warn!(
+            bin,
+            "grok --help does not list stream-json; using streaming-json"
+        );
+    }
+    accepts
+}
+
+fn output_format_flag(bin: &str, stream_json: bool) -> &'static str {
+    if !stream_json {
+        return "plain";
+    }
+    if grok_accepts_stream_json(bin) {
+        "stream-json"
+    } else {
+        "streaming-json"
+    }
+}
+
 /// Argv after the grok binary. The prompt file path is included. The
-/// prompt body is not.
+/// prompt body is not. `output_format` is `stream-json`, `streaming-json`,
+/// or `plain`.
 #[allow(clippy::too_many_arguments)]
 fn grok_argv(
     workdir: &Path,
@@ -496,13 +589,13 @@ fn grok_argv(
     scoped: bool,
     allow: GrokAllow<'_>,
     resume: bool,
-    stream_json: bool,
+    output_format: &str,
 ) -> Vec<String> {
     let mut args = vec![
         "--cwd".into(),
         workdir.display().to_string(),
         "--output-format".into(),
-        if stream_json { "stream-json" } else { "plain" }.into(),
+        output_format.into(),
         "--no-alt-screen".into(),
         "--permission-mode".into(),
         match (scoped, allow.permission) {
@@ -610,6 +703,20 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         resume,
         exec,
     } = child_spec;
+    let output_format = {
+        let probe = bin.to_string();
+        let stream_json = exec.stream_json;
+        match tokio::task::spawn_blocking(move || output_format_flag(&probe, stream_json)).await {
+            Ok(flag) => flag,
+            Err(_) => {
+                if stream_json {
+                    "stream-json"
+                } else {
+                    "plain"
+                }
+            }
+        }
+    };
     let args = grok_argv(
         workdir,
         prompt,
@@ -618,7 +725,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         scoped,
         allow,
         resume,
-        exec.stream_json,
+        output_format,
     );
     let mut command = tokio::process::Command::new(bin);
     command
@@ -778,6 +885,16 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
             grok_session,
         };
     }
+    if !success {
+        let tail = stderr_log_tail(stderr);
+        if !tail.is_empty() {
+            tracing::warn!(
+                session = session_id,
+                stderr_tail = %tail,
+                "grok exited with an error"
+            );
+        }
+    }
     let result = if success && !text.is_empty() {
         Ok(text)
     } else if !text.is_empty() {
@@ -815,14 +932,9 @@ pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 fn detach_from_terminal(_command: &mut tokio::process::Command) {}
 
-/// A deadline hit. The log keeps grok's stderr tail (local only). The
-/// callback gets the reason `timeout`, plus whatever answer text grok had.
-fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
-    let (tail, total) = {
-        let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
-        (t.tail_text(), t.total)
-    };
-    let tail: String = tail
+/// Last 400 characters of stderr, for a local log line. Not a callback reason.
+fn stderr_log_tail(stderr: &str) -> String {
+    stderr
         .trim()
         .chars()
         .rev()
@@ -830,7 +942,17 @@ fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id:
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .collect();
+        .collect()
+}
+
+/// A deadline hit. The log keeps grok's stderr tail (local only). The
+/// callback gets the reason `timeout`, plus whatever answer text grok had.
+fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
+    let (tail, total) = {
+        let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
+        (t.tail_text(), t.total)
+    };
+    let tail = stderr_log_tail(&tail);
     tracing::warn!(
         session = session_id,
         stdout_bytes = text.len(),
@@ -924,6 +1046,60 @@ mod tests {
     }
 
     #[test]
+    fn help_token_stream_json_is_not_a_prefix_of_streaming_json() {
+        assert!(help_lists_stream_json(
+            "possible values: plain, json, streaming-json, streaming-messages-json, stream-json"
+        ));
+        assert!(!help_lists_stream_json(
+            "[possible values: plain, json, streaming-json, streaming-messages-json]"
+        ));
+        assert!(!help_lists_stream_json("streaming-json"));
+        assert!(help_lists_stream_json("--output-format <stream-json>"));
+        assert!(!help_lists_stream_json(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_format_follows_grok_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let modern = write_help(
+            dir.path(),
+            "modern",
+            "#!/bin/sh\necho 'possible values: plain, json, stream-json'\n",
+        );
+        assert_eq!(
+            output_format_flag(modern.to_str().unwrap(), true),
+            "stream-json"
+        );
+        assert_eq!(output_format_flag(modern.to_str().unwrap(), false), "plain");
+
+        let old = write_help(
+            dir.path(),
+            "old",
+            "#!/bin/sh\necho '[possible values: plain, json, streaming-json, streaming-messages-json]'\n",
+        );
+        assert_eq!(
+            output_format_flag(old.to_str().unwrap(), true),
+            "streaming-json"
+        );
+
+        let broken = write_help(dir.path(), "broken", "#!/bin/sh\nexit 2\n");
+        assert_eq!(
+            output_format_flag(broken.to_str().unwrap(), true),
+            "stream-json"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_help(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
     fn turn_budget_follows_approval_trust_and_the_request() {
         let trusted = trusted();
         assert_eq!(grok_turns(None, "koder", None, 30, &trusted), 1);
@@ -937,6 +1113,13 @@ mod tests {
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        // The runner probes `--help` before the job. Doubles must not log,
+        // sleep, or consume a one-shot refusal on that probe. Empty help
+        // keeps `--output-format stream-json`.
+        let body = match body.strip_prefix("#!/bin/sh\n") {
+            Some(rest) => format!("#!/bin/sh\nif [ \"$1\" = --help ]; then exit 0; fi\n{rest}"),
+            None => body.to_string(),
+        };
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
         use std::os::unix::fs::PermissionsExt;

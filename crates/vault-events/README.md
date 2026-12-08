@@ -351,7 +351,11 @@ Zenoh session.
   follow-up). `RUST_LOG` is removed from grok's environment: at `info` grok
   logs whole requests to stderr. stdout and stderr are read concurrently to
   their end; only a bounded stderr tail is kept. grok runs with
-  `--output-format stream-json`: its `result` line says the run finished.
+  `--output-format stream-json` when `grok --help` lists that value, and
+  `streaming-json` otherwise (grok 1.0.92). The finishing line (`result`,
+  or `end` with `stopReason: end_turn`) says the run finished. A non-zero
+  exit logs a bounded stderr tail locally; the callback reason stays
+  `grok exited with an error`.
   If grok has not exited `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS` (default
   20) after that line, the run is finished with that answer and the
   process group is killed. `VAULT_DOORBELL_GROK_OUTPUT=plain` goes back to
