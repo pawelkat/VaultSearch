@@ -26,6 +26,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#configuredContext",
       "@type": "xsd:positiveInteger"
     },
+    "connectEndpoints": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#connectEndpoint",
+      "@container": "@set"
+    },
     "diagMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#diagMode"
     },
@@ -59,6 +63,14 @@
     },
     "launchCommand": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#launchCommand"
+    },
+    "linkedRouters": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#linkedRouter",
+      "@container": "@set"
+    },
+    "listenEndpoints": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#listenEndpoint",
+      "@container": "@set"
     },
     "maxTokensSuggest": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
@@ -124,6 +136,9 @@
     },
     "workerId": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#workerId"
+    },
+    "zenohRole": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#zenohRole"
     },
     "schemaVersion": null,
     "@graph": null,
