@@ -168,6 +168,7 @@ fn start_agent_opts(
         caps_search_socket: std::env::temp_dir().join("vault-search-test.sock"),
         caps_model_env: None,
         caps_allowlist: None,
+        caps_fragments: None,
         host_doorbell: false,
     };
     let task = tokio::spawn(async move {

@@ -504,6 +504,51 @@ To enable the bridge on the box, set `VAULT_DOORBELL_BRIDGE=1` in
 the process you stop). Do not replace the binary until this change is
 reviewed and merged.
 
+## Caps fragments from local programs (`--caps-dir`)
+
+Only vault-events answers `vault/caps/<device>`. Another program on the
+same device that wants to appear there does not declare a queryable; it
+drops a **caps fragment** into a directory the agent reads on every caps
+query:
+
+- Directory: `--caps-dir` / `VAULT_EVENTS_CAPS_DIR`, default
+  `$XDG_CONFIG_HOME/vault-events/caps.d`, else `~/.config/vault-events/caps.d`.
+  A missing directory adds nothing. `--no-caps-dir` turns it off.
+- A fragment is a complete caps v2 document (`@context`, `schemaVersion: 2`,
+  non-empty `@graph`) in a `*.json` file. Files starting with `.` are
+  ignored, so writers write a dot temp file and rename it into place. At
+  most 32 files of 64 KiB each, read in file-name order.
+- Each file must pass the bundled `caps-v2.schema.json`. Every node must be
+  one of `LlmChatProvider`, `EmbeddingIndexProvider`, `CodingAgentProvider`,
+  `ChatModel`, `WorkerRuntime`, `WorkerSnapshot`, and belong to this device
+  (`hostedOn` is this device, or `publishedOn` is `id/<device>`). One bad node
+  skips the whole file; a skipped file is logged once per version and the
+  reply is still served.
+- A file not rewritten for `--caps-fragment-live-secs` (default 180) loses
+  its live values (`ready`, `activeSessions`, `nCtx`, `maxTokensSuggest`,
+  `servesModel`); the rest of its description stays.
+- Duplicate `@id`: a built-in node wins over a fragment, the first fragment
+  over a later one.
+- Fragment nodes go after the built-in nodes and before the `ZenohSession`,
+  in all three caps modes (vault search provider, workers only, session only).
+
+The first user is the Strands coding agent (`pawelkat/strands-agent`,
+`strands-agent caps --write [--watch 60]`), which writes
+`caps.d/<device>-coding-agent.json` with a `CodingAgentProvider` and a
+`WorkerSnapshot` node (vault-ontology PR #19). `vault-events caps
+--caps-dir DIR` shows the merged document locally without Zenoh.
+
+`vault-events caps-get <device> [--connect tcp/HOST:7447] [--summary]` does a
+Zenoh GET of `vault/caps/<device>`, prints every reply and checks each
+against the bundled schema (exit 1 when nothing answers or a reply is
+invalid).
+
+The bundled `caps-v2.schema.json`, `caps-v2.context.jsonld` and
+`worker.schema.json` in `crates/vault-doorbell/schema` (and
+`ONTOLOGY_VERSION` = `0.1.0+ee5e6e5`) come from vault-ontology PR #19 at
+`ee5e6e5`, which adds `CodingAgentProvider`. That PR was not merged when
+they were copied; refresh them when it merges.
+
 ## vault-searchd
 
 No code change needed. The agent writes through temp file + rename inside
@@ -623,3 +668,15 @@ events and over Drive. This crate does **not** read it yet; the box hub's dial-o
   refetch, a source that always lies never yields bytes, outgoing cache
   limits, the hub's blob store and conversion of older inline entries, and
   that a reference is never applied without verified bytes.
+- Unit (caps fragments): a coding-agent fragment loads and merges into the
+  vault search document and a session-only document, both still valid caps
+  v2, fragments before the `ZenohSession`; malformed, empty, wrong
+  `schemaVersion`, empty `@graph`, schema-invalid, `null` value, other
+  device, `ZenohSession` node, extra top-level key, oversized file,
+  directory and mixed-device files are skipped while good ones stay; dot and
+  non-`.json` files are ignored; stale fragments lose only live values;
+  duplicate `@id` (built-in wins, then first fragment); file cap; warn once.
+- `caps::tests::caps_reply_over_zenoh_carries_local_fragments`: real Zenoh
+  router on loopback; a GET of `vault/caps/towerx` carries the fragment,
+  sees a rewrite on the next query and its removal after, with a broken file
+  next to it; a session-only device serves fragment plus session.

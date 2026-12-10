@@ -35,6 +35,11 @@
 //! a document that holds only those nodes. Every agent also appends one
 //! `ZenohSession` node. [`serve_zenoh`] publishes that node alone when the
 //! process has neither a search provider nor a worker.
+//!
+//! All three also append the nodes of local caps fragments (`--caps-dir`,
+//! see [`crate::caps_fragments`]), read again on every query, before the
+//! `ZenohSession` node. That is how another program on the device (the
+//! Strands coding agent) is advertised without a queryable of its own.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -45,6 +50,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use zenoh::Session;
 
+use crate::caps_fragments::FragmentDir;
 use crate::net::BoxError;
 
 pub const CAPS_PREFIX: &str = "vault/caps";
@@ -545,12 +551,14 @@ pub async fn serve(
     probe: CapsProbe,
     runtime: Vec<Value>,
     zenoh: crate::zenoh_caps::ZenohStatic,
+    fragments: Option<FragmentDir>,
 ) -> Result<CapsGuard, BoxError> {
     let key = caps_key(&identity.device);
     let queryable = session.declare_queryable(&key).complete(true).await?;
     let reply_key = key.clone();
     let runtime_count = runtime.len();
     let live_session = session.clone();
+    log_fragment_dir(fragments.as_ref());
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
             let identity = identity.clone();
@@ -560,6 +568,7 @@ pub async fn serve(
                 .unwrap_or_default();
             let mut doc = vault_caps_document(&identity, &live);
             append_runtime_nodes(&mut doc, &runtime);
+            append_fragments(&mut doc, fragments.as_ref()).await;
             let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
             crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
             let body = serde_json::to_vec(&doc).unwrap_or_default();
@@ -575,6 +584,23 @@ pub async fn serve(
         );
     }
     Ok(CapsGuard { task })
+}
+
+/// Appends the nodes of the local fragment directory, if any.
+async fn append_fragments(doc: &mut Value, fragments: Option<&FragmentDir>) {
+    if let Some(dir) = fragments {
+        let loaded = dir.load_async().await;
+        crate::caps_fragments::merge_into(doc, &loaded.nodes);
+    }
+}
+
+fn log_fragment_dir(fragments: Option<&FragmentDir>) {
+    if let Some(dir) = fragments {
+        tracing::info!(
+            "caps fragments read from {} on each query",
+            dir.dir.display()
+        );
+    }
 }
 
 fn append_runtime_nodes(doc: &mut Value, nodes: &[Value]) {
@@ -594,6 +620,7 @@ pub async fn serve_runtime(
     device: &str,
     nodes: Vec<Value>,
     zenoh: crate::zenoh_caps::ZenohStatic,
+    fragments: Option<FragmentDir>,
 ) -> Result<CapsGuard, BoxError> {
     if nodes.is_empty() {
         return Err("no WorkerRuntime nodes to serve".into());
@@ -603,9 +630,11 @@ pub async fn serve_runtime(
     let reply_key = key.clone();
     let count = nodes.len();
     let live_session = session.clone();
+    log_fragment_dir(fragments.as_ref());
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
             let mut doc = vault_doorbell::runtime_document(&nodes);
+            append_fragments(&mut doc, fragments.as_ref()).await;
             let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
             crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
             let body = serde_json::to_vec(&doc).unwrap_or_default();
@@ -618,28 +647,49 @@ pub async fn serve_runtime(
     Ok(CapsGuard { task })
 }
 
-/// Answer `vault/caps/<device>` with only the `ZenohSession`. Used when the
-/// agent has neither a search provider nor a running doorbell worker.
+/// Answer `vault/caps/<device>` with the `ZenohSession` plus any local
+/// fragments. Used when the agent has neither a search provider nor a
+/// running doorbell worker. A query that would get an empty `@graph` gets
+/// no reply.
 pub async fn serve_zenoh(
     session: &Session,
     zenoh: crate::zenoh_caps::ZenohStatic,
+    fragments: Option<FragmentDir>,
 ) -> Result<CapsGuard, BoxError> {
-    if !crate::zenoh_caps::publishable(&zenoh) {
+    let publish_session = crate::zenoh_caps::publishable(&zenoh);
+    if !publish_session && fragments.is_none() {
         return Err("zenoh session not advertised".into());
     }
     let key = caps_key(&zenoh.device);
     let queryable = session.declare_queryable(&key).complete(true).await?;
     let reply_key = key.clone();
     let live_session = session.clone();
+    let task_fragments = fragments.clone();
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
-            let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
-            let doc = crate::zenoh_caps::zenoh_only_document(&zenoh, &linked);
+            let mut doc = json!({
+                "@context": CONTEXT_URL,
+                "schemaVersion": SCHEMA_VERSION,
+                "@graph": [],
+            });
+            append_fragments(&mut doc, task_fragments.as_ref()).await;
+            if publish_session {
+                let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
+                crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
+            }
+            if doc["@graph"].as_array().is_none_or(|g| g.is_empty()) {
+                continue;
+            }
             let body = serde_json::to_vec(&doc).unwrap_or_default();
             let _ = query.reply(reply_key.clone(), body).await;
         }
     });
-    tracing::info!("caps queryable {key} (ZenohSession only)");
+    if publish_session {
+        tracing::info!("caps queryable {key} (ZenohSession plus local fragments)");
+    } else {
+        tracing::info!("caps queryable {key} (local fragments only)");
+    }
+    log_fragment_dir(fragments.as_ref());
     Ok(CapsGuard { task })
 }
 
@@ -1251,6 +1301,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                         listen: vec![],
                         connect: vec![listen.clone()],
                     },
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -1300,5 +1351,163 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                 "vault/caps/towerx".to_string()
             ]
         );
+    }
+
+    /// Fragments in `--caps-dir` reach a real Zenoh GET of
+    /// `vault/caps/<device>`, are read again on each query, and a malformed
+    /// file does not break the reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caps_reply_over_zenoh_carries_local_fragments() {
+        use crate::caps_fragments::{sample_coding_agent_fragment, FragmentDir};
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listen = format!("tcp/127.0.0.1:{port}");
+        let endpoint = std::slice::from_ref(&listen);
+        let _router = zenoh::open(crate::net::router_config(endpoint, &[]).unwrap())
+            .await
+            .unwrap();
+        let agent = zenoh::open(crate::net::client_config(endpoint).unwrap())
+            .await
+            .unwrap();
+        let querier = zenoh::open(crate::net::client_config(endpoint).unwrap())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, doc: &Value| {
+            std::fs::write(dir.path().join(name), serde_json::to_vec(doc).unwrap()).unwrap()
+        };
+        write(
+            "towerx-coding-agent.json",
+            &sample_coding_agent_fragment("towerx", true),
+        );
+        std::fs::write(dir.path().join("broken.json"), b"{").unwrap();
+        let fragments =
+            FragmentDir::new(dir.path().to_path_buf(), "towerx", Duration::from_secs(180));
+        let zenoh_static = |device: &str| crate::zenoh_caps::ZenohStatic {
+            device: device.into(),
+            role: "client".into(),
+            listen: vec![],
+            connect: vec![listen.clone()],
+        };
+        let probe = CapsProbe {
+            llama_url: "http://127.0.0.1:9".into(),
+            search_socket: PathBuf::from("/tmp/vault-search-caps-fragment-test.sock"),
+            timeout: Duration::from_millis(50),
+            model_env: None,
+            allowlist: None,
+        };
+        let identity = identity(
+            "towerx",
+            "https://towerx.example/v1/chat/completions",
+            None,
+            None,
+        )
+        .unwrap();
+        let _towerx = serve(
+            &agent,
+            identity,
+            probe,
+            Vec::new(),
+            zenoh_static("towerx"),
+            Some(fragments.clone()),
+        )
+        .await
+        .unwrap();
+        // A device with neither provider nor worker: fragments plus session.
+        let other_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other_dir.path().join("a.json"),
+            serde_json::to_vec(&sample_coding_agent_fragment("nitro5", false)).unwrap(),
+        )
+        .unwrap();
+        let _nitro = serve_zenoh(
+            &agent,
+            zenoh_static("nitro5"),
+            Some(FragmentDir::new(
+                other_dir.path().to_path_buf(),
+                "nitro5",
+                Duration::from_secs(180),
+            )),
+        )
+        .await
+        .unwrap();
+
+        async fn get(querier: &Session, key: &str) -> Option<Value> {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let replies = querier
+                    .get(key)
+                    .timeout(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                if let Ok(reply) = replies.recv_async().await {
+                    let sample = reply.result().unwrap();
+                    return Some(serde_json::from_slice(&sample.payload().to_bytes()).unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            None
+        }
+        let node = |doc: &Value, ty: &str| {
+            doc["@graph"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["@type"] == ty)
+                .cloned()
+        };
+
+        let doc = get(&querier, "vault/caps/towerx")
+            .await
+            .expect("towerx reply");
+        vault_doorbell::validate_caps(&doc).unwrap();
+        let types: Vec<&str> = doc["@graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["@type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "LlmChatProvider",
+                "CodingAgentProvider",
+                "WorkerSnapshot",
+                "ZenohSession"
+            ]
+        );
+        let coding = node(&doc, "CodingAgentProvider").unwrap();
+        assert_eq!(coding["ready"], true);
+        assert_eq!(
+            coding["handledByWorker"],
+            format!("{ID_BASE}worker-towerx-coding-agent")
+        );
+
+        // Rewritten fragment: the next query sees it.
+        write(
+            "towerx-coding-agent.json",
+            &sample_coding_agent_fragment("towerx", false),
+        );
+        let doc = get(&querier, "vault/caps/towerx").await.unwrap();
+        assert_eq!(node(&doc, "CodingAgentProvider").unwrap()["ready"], false);
+
+        // Removed fragment: gone from the reply, the rest still served.
+        std::fs::remove_file(dir.path().join("towerx-coding-agent.json")).unwrap();
+        let doc = get(&querier, "vault/caps/towerx").await.unwrap();
+        assert!(node(&doc, "CodingAgentProvider").is_none());
+        vault_doorbell::validate_caps(&doc).unwrap();
+
+        let doc = get(&querier, "vault/caps/nitro5")
+            .await
+            .expect("nitro5 reply");
+        vault_doorbell::validate_caps(&doc).unwrap();
+        assert_eq!(
+            node(&doc, "CodingAgentProvider").unwrap()["hostedOn"]["deviceId"],
+            "nitro5"
+        );
+        assert!(node(&doc, "ZenohSession").is_some());
     }
 }

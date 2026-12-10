@@ -835,6 +835,9 @@ pub struct AgentOpts {
     pub caps_model_env: Option<PathBuf>,
     /// `LlamaSwitch` allowlist read by the caps probe (`availableModel`).
     pub caps_allowlist: Option<PathBuf>,
+    /// Local caps fragments (`--caps-dir`) appended to every caps reply.
+    /// `None` reads none.
+    pub caps_fragments: Option<crate::caps_fragments::FragmentDir>,
     /// Start the doorbell workers and the callback bridge from this host's
     /// doorbell config (`VAULT_DOORBELL_*`, `config.env`). The binary sets
     /// `true`. Tests set `false` so the host's config cannot leak into them.
@@ -1594,6 +1597,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             probe,
             runtime_nodes,
             zenoh.clone(),
+            opts.caps_fragments.clone(),
         )
         .await
         {
@@ -1604,7 +1608,14 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             }
         }
     } else if has_runtime {
-        match crate::caps::serve_runtime(&session, &opts.device, runtime_nodes, zenoh.clone()).await
+        match crate::caps::serve_runtime(
+            &session,
+            &opts.device,
+            runtime_nodes,
+            zenoh.clone(),
+            opts.caps_fragments.clone(),
+        )
+        .await
         {
             Ok(guard) => Some(guard),
             Err(e) => {
@@ -1613,7 +1624,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             }
         }
     } else {
-        match crate::caps::serve_zenoh(&session, zenoh).await {
+        match crate::caps::serve_zenoh(&session, zenoh, opts.caps_fragments.clone()).await {
             Ok(guard) => Some(guard),
             Err(e) => {
                 tracing::warn!("caps queryable not declared: {e}");
