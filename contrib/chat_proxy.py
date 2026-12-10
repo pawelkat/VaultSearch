@@ -191,6 +191,18 @@ def search_socket() -> str:
     return f"/tmp/vault-search-{os.getuid()}.sock"
 
 
+def tool_rounds() -> int:
+    """Tool turns for one question. Nitro stays at 8. TowerX sets VAULT_CHAT_ROUNDS."""
+    raw = os.environ.get("VAULT_CHAT_ROUNDS")
+    if raw is None or not raw.strip():
+        return 8
+    try:
+        value = int(raw)
+    except ValueError:
+        return 8
+    return value if value >= 1 else 8
+
+
 def search_k_bounds() -> tuple[int, int]:
     """Nitro5 is 4 and 4. TowerX sets VAULT_SEARCH_K_DEFAULT and VAULT_SEARCH_K_MAX."""
 
@@ -756,7 +768,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload["tools"] = tools
                 payload.setdefault("tool_choice", "auto")
         try:
-            result = complete_with_tools(payload, post_chat, run_vault_search)
+            result = complete_with_tools(
+                payload, post_chat, run_vault_search, rounds=tool_rounds()
+            )
         except (OSError, json.JSONDecodeError, KeyError, IndexError) as exc:
             self.send_error(502, f"chat failed: {exc}")
             return
@@ -1176,6 +1190,17 @@ def self_test() -> None:
     )
     assert health_verdict(503, True)[1]["status"] == "loading"
     assert health_verdict(None, True)[0] == 502
+    previous = os.environ.get("VAULT_CHAT_ROUNDS")
+    os.environ.pop("VAULT_CHAT_ROUNDS", None)
+    assert tool_rounds() == 8
+    os.environ["VAULT_CHAT_ROUNDS"] = "50"
+    assert tool_rounds() == 50
+    os.environ["VAULT_CHAT_ROUNDS"] = "nope"
+    assert tool_rounds() == 8
+    if previous is None:
+        os.environ.pop("VAULT_CHAT_ROUNDS", None)
+    else:
+        os.environ["VAULT_CHAT_ROUNDS"] = previous
     print("self-test ok")
 
 
