@@ -504,6 +504,31 @@ To enable the bridge on the box, set `VAULT_DOORBELL_BRIDGE=1` in
 the process you stop). Do not replace the binary until this change is
 reviewed and merged.
 
+### Sending a request from the command line
+
+- `vault-events doorbell-put FILE [--connect EP]`: validate the request
+  JSON in `FILE` and put it on `vault/request/<to>`. Prints
+  `put vault/request/<to>`.
+- `vault-events doorbell-put FILE --wait [--timeout-secs N] [--connect EP]`:
+  subscribe to the request's callbacks first, then put the request, then
+  wait up to `N` seconds (default 30) for the callback with the same `id`.
+  The callback bot is the request's `callback`, else its `from`. Prints
+  `put vault/request/<to>` on stderr and the callback JSON on stdout, like
+  `doorbell-wait`. Exit code 0 when the callback arrived (whatever its
+  `status`, including `Rejected`), 1 on timeout or error.
+- `vault-events doorbell-wait BOT ID [--timeout-secs N] [--connect EP]`:
+  wait for a callback with `id` = `ID` on `vault/callback/<BOT>`.
+
+Callbacks are plain Zenoh puts; nothing stores them. `doorbell-wait`
+subscribes only when it starts, so a callback published before that, for
+example an instant `Rejected` from a worker that refuses the request, is
+missed and `doorbell-wait` exits 1 with `no callback for <ID>`. To send a
+request and get its callback, use `doorbell-put --wait` instead of
+`doorbell-put` followed by `doorbell-wait`. `doorbell-wait` is still fine
+for a request that was already sent, as long as its callback has not been
+published yet, or when a separate listener that was already running is
+used.
+
 ## Caps fragments from local programs (`--caps-dir`)
 
 Only vault-events answers `vault/caps/<device>`. Another program on the

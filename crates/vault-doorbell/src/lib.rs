@@ -55,8 +55,8 @@ pub use validate::{
     validate_result_note, validate_worker,
 };
 pub use worker::{
-    list_workers, put_request, spawn, wait_callback, Handle, NoteTrigger, WorkerSight,
-    REQUEST_NOTES_KEY,
+    callback_bot_for_request, list_workers, put_request, put_request_and_wait, spawn,
+    wait_callback, CallbackWaiter, Handle, NoteTrigger, WorkerSight, REQUEST_NOTES_KEY,
 };
 
 use std::sync::Arc;
