@@ -415,6 +415,7 @@ mod tests {
             callback: Some("koder".into()),
             approved: None,
             max_turns: None,
+            session_ref: None,
             body: body.into(),
         }
     }

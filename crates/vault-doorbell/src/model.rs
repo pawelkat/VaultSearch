@@ -37,6 +37,9 @@ pub struct Request {
     pub approved: Option<bool>,
     /// Optional request cap. The runner clamps it to the worker budget.
     pub max_turns: Option<u32>,
+    /// Optional agent session id to resume (ontology sessionRef, #21).
+    /// Carried through unchanged; this worker does not act on it.
+    pub session_ref: Option<String>,
     pub body: String,
 }
 
@@ -172,6 +175,7 @@ pub fn parse_request(doc: &Value) -> Result<Request, String> {
         }
         Some(_) => return Err("maxTurns must be an integer >= 1".into()),
     };
+    let session_ref = optional_string(obj, "sessionRef")?;
     let body = required_string(obj, "body")?;
     if body.is_empty() {
         return Err("body is empty".into());
@@ -188,6 +192,7 @@ pub fn parse_request(doc: &Value) -> Result<Request, String> {
         callback: optional_string(obj, "callback")?,
         approved,
         max_turns,
+        session_ref,
         body,
     })
 }
@@ -249,6 +254,27 @@ mod tests {
         doc["maxTurns"] = json!(0);
         assert!(parse_request(&doc).is_err());
         doc["maxTurns"] = json!("4");
+        assert!(parse_request(&doc).is_err());
+    }
+
+    #[test]
+    fn parse_reads_optional_session_ref() {
+        let mut doc = json!({
+            "id": "req-1",
+            "from": "vaulthome",
+            "to": "towerx-strands",
+            "mode": "Now",
+            "body": "continue"
+        });
+        assert_eq!(parse_request(&doc).unwrap().session_ref, None);
+        doc["sessionRef"] = json!("sess-42");
+        assert_eq!(
+            parse_request(&doc).unwrap().session_ref.as_deref(),
+            Some("sess-42")
+        );
+        doc["sessionRef"] = json!("");
+        assert!(parse_request(&doc).is_err());
+        doc["sessionRef"] = json!(3);
         assert!(parse_request(&doc).is_err());
     }
 }

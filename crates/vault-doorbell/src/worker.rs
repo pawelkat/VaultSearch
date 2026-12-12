@@ -513,6 +513,7 @@ async fn bad_note(session: &Session, live: &Live, bad: &BadNote) {
         callback: None,
         approved: None,
         max_turns: None,
+        session_ref: None,
         body: bad.body.clone(),
     };
     let reason = truncate(&bad.reason, 400);
