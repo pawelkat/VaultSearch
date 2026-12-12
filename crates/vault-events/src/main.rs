@@ -10,7 +10,8 @@ use tracing_subscriber::EnvFilter;
 use std::io::Read;
 
 use vault_events::{
-    ack, agent, blob, caps, claims, event, hub, key, net, presence, vault, zenoh_caps,
+    ack, agent, blob, caps, caps_fragments, claims, event, hub, key, net, presence, vault,
+    zenoh_caps,
 };
 
 #[derive(Parser)]
@@ -21,6 +22,93 @@ use vault_events::{
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// `--caps-dir` / `--no-caps-dir` to a fragment source.
+fn fragment_dir(
+    dir: Option<PathBuf>,
+    off: bool,
+    device: &str,
+    live_secs: u64,
+) -> Option<caps_fragments::FragmentDir> {
+    if off {
+        return None;
+    }
+    let dir = dir.or_else(caps_fragments::default_dir)?;
+    Some(caps_fragments::FragmentDir::new(
+        dir,
+        device,
+        Duration::from_secs(live_secs.max(1)),
+    ))
+}
+
+/// `vault-events caps-get`.
+async fn caps_get(
+    device: &str,
+    connect: &[String],
+    timeout: Duration,
+    summary: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let key = caps::caps_key(device);
+    let s = zenoh::open(net::client_config(connect)?).await?;
+    let replies = s
+        .get(&key)
+        .target(zenoh::query::QueryTarget::All)
+        .consolidation(zenoh::query::ConsolidationMode::None)
+        .timeout(timeout)
+        .await?;
+    let mut answered = 0;
+    let mut invalid = 0;
+    while let Ok(reply) = replies.recv_async().await {
+        let sample = match reply.result() {
+            Ok(sample) => sample,
+            Err(e) => {
+                eprintln!(
+                    "error reply: {}",
+                    e.payload().try_to_string().unwrap_or_default()
+                );
+                invalid += 1;
+                continue;
+            }
+        };
+        answered += 1;
+        let bytes = sample.payload().to_bytes();
+        let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(doc) => doc,
+            Err(e) => {
+                eprintln!("{}: not JSON: {e}", sample.key_expr());
+                invalid += 1;
+                continue;
+            }
+        };
+        if summary {
+            println!("# {}", sample.key_expr());
+            for node in doc["@graph"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}",
+                    node["@type"].as_str().unwrap_or("?"),
+                    node["@id"].as_str().unwrap_or("?")
+                );
+            }
+        } else {
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        match vault_doorbell::validate_caps(&doc) {
+            Ok(()) => eprintln!("{}: valid caps v2 (bundled schema)", sample.key_expr()),
+            Err(e) => {
+                eprintln!("{}: INVALID: {e}", sample.key_expr());
+                invalid += 1;
+            }
+        }
+    }
+    s.close().await?;
+    if answered == 0 {
+        return Err(format!("nothing answered {key} within {}s", timeout.as_secs()).into());
+    }
+    if invalid > 0 {
+        return Err(format!("{invalid} invalid reply(ies) on {key}").into());
+    }
+    Ok(())
 }
 
 fn home() -> PathBuf {
@@ -167,6 +255,19 @@ enum Cmd {
         /// `availableModel` out of the caps document.
         #[arg(long)]
         caps_allowlist: Option<PathBuf>,
+        /// Directory of local caps fragments (caps v2 documents, `*.json`)
+        /// whose nodes are appended to every `vault/caps/<device>` reply.
+        /// Default: `$XDG_CONFIG_HOME/vault-events/caps.d`, else
+        /// `~/.config/vault-events/caps.d`. A missing directory adds nothing.
+        #[arg(long, env = "VAULT_EVENTS_CAPS_DIR")]
+        caps_dir: Option<PathBuf>,
+        /// Do not read caps fragments.
+        #[arg(long, conflicts_with = "caps_dir")]
+        no_caps_dir: bool,
+        /// A fragment not rewritten for this many seconds loses its live
+        /// values (`ready`, `activeSessions`, `nCtx`, ...).
+        #[arg(long, default_value_t = caps_fragments::DEFAULT_LIVE_SECS)]
+        caps_fragment_live_secs: u64,
     },
     /// Print one caps v2 document for vault search, after a live probe. Exits.
     Caps {
@@ -187,6 +288,34 @@ enum Cmd {
         /// Llama allowlist. Default: `~/.config/llama-server/models.toml`.
         #[arg(long)]
         allowlist: Option<PathBuf>,
+        /// Directory of local caps fragments (caps v2 documents, `*.json`)
+        /// whose nodes are appended to every `vault/caps/<device>` reply.
+        /// Default: `$XDG_CONFIG_HOME/vault-events/caps.d`, else
+        /// `~/.config/vault-events/caps.d`. A missing directory adds nothing.
+        #[arg(long, env = "VAULT_EVENTS_CAPS_DIR")]
+        caps_dir: Option<PathBuf>,
+        /// Do not read caps fragments.
+        #[arg(long, conflicts_with = "caps_dir")]
+        no_caps_dir: bool,
+        /// A fragment not rewritten for this many seconds loses its live
+        /// values (`ready`, `activeSessions`, `nCtx`, ...).
+        #[arg(long, default_value_t = caps_fragments::DEFAULT_LIVE_SECS)]
+        caps_fragment_live_secs: u64,
+    },
+    /// Ask the network for `vault/caps/<device>` (a Zenoh GET), print the
+    /// reply and check it against the bundled caps v2 schema. Exits 1 when
+    /// nothing answers or a reply is invalid.
+    CapsGet {
+        /// Device id, for example `towerx`.
+        device: String,
+        #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
+        connect: Vec<String>,
+        /// Seconds to wait for replies.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+        /// Print only the `@id` and `@type` of each node.
+        #[arg(long)]
+        summary: bool,
     },
     /// Write (or delete) one note as a named writer: reads the content from
     /// stdin, writes it atomically, and leaves a claim so the running agent
@@ -446,6 +575,9 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             caps_search_socket,
             caps_model_env,
             caps_allowlist,
+            caps_dir,
+            no_caps_dir,
+            caps_fragment_live_secs,
         } => {
             if !claims::valid_writer_name(&program) {
                 return Err(format!("--program {program:?}: use [A-Za-z0-9._-], max 32").into());
@@ -498,6 +630,12 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 caps_search_socket: caps_search_socket.unwrap_or_else(caps::default_search_socket),
                 caps_model_env: caps_model_env.or_else(caps::default_model_env),
                 caps_allowlist: caps_allowlist.or_else(caps::default_allowlist),
+                caps_fragments: fragment_dir(
+                    caps_dir,
+                    no_caps_dir,
+                    &device_id,
+                    caps_fragment_live_secs,
+                ),
                 host_doorbell: true,
             };
             agent::run(opts, None).await
@@ -510,6 +648,9 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             llama_url,
             search_socket,
             allowlist,
+            caps_dir,
+            no_caps_dir,
+            caps_fragment_live_secs,
         } => {
             let identity = caps::identity(&device, &endpoint, label.as_deref(), comment.as_deref())
                 .map_err(anyhow::Error::msg)?;
@@ -520,11 +661,34 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 model_env: caps::default_model_env(),
                 allowlist: allowlist.or_else(caps::default_allowlist),
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&caps::vault_caps_document(&identity, &live))?
-            );
+            let mut doc = caps::vault_caps_document(&identity, &live);
+            if let Some(dir) = fragment_dir(caps_dir, no_caps_dir, &device, caps_fragment_live_secs)
+            {
+                let loaded = dir.load();
+                caps_fragments::merge_into(&mut doc, &loaded.nodes);
+                for (name, why) in &loaded.rejected {
+                    eprintln!("caps fragment {name} skipped: {why}");
+                }
+                for name in &loaded.stale {
+                    eprintln!("caps fragment {name} is stale: live values dropped");
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&doc)?);
             Ok(())
+        }
+        Cmd::CapsGet {
+            device,
+            connect,
+            timeout,
+            summary,
+        } => {
+            caps_get(
+                &device,
+                &connect,
+                Duration::from_secs(timeout.max(1)),
+                summary,
+            )
+            .await
         }
         Cmd::Index {
             connect,

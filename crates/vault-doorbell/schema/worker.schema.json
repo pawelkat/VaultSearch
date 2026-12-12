@@ -68,7 +68,8 @@
       "enum": [
         "QwenProxy",
         "GrokCli",
-        "LlamaSwitch"
+        "LlamaSwitch",
+        "StrandsAgent"
       ]
     },
     "status": {

@@ -18,6 +18,7 @@ pub mod ack;
 pub mod agent;
 pub mod blob;
 pub mod caps;
+pub mod caps_fragments;
 pub mod claims;
 pub mod conflict;
 pub mod event;

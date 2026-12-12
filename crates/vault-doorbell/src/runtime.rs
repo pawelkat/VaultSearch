@@ -1,4 +1,4 @@
-//! `WorkerRuntime` nodes of caps v2 (vault-ontology 6b6720a).
+//! `WorkerRuntime` nodes of caps v2 (vault-ontology ee5e6e5, PR #19, not merged yet).
 //!
 //! One node per doorbell worker: the settings the process is running with
 //! right now, read from the parsed host config. The same nodes go on
@@ -21,7 +21,7 @@ pub const CAPS_CONTEXT_URL: &str =
 pub const CAPS_ID_BASE: &str = "https://pawelkat.github.io/vault-ontology/id/";
 /// `owl:versionInfo` of the bundled ontology plus the vault-ontology commit
 /// the files in `schema/` were copied from. Update both on a refresh.
-pub const ONTOLOGY_VERSION: &str = "0.1.0+6b6720a";
+pub const ONTOLOGY_VERSION: &str = "0.1.0+ee5e6e5";
 
 /// What this build is. Fields the build cannot vouch for stay `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
