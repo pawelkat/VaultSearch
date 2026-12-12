@@ -61,6 +61,11 @@
       "minimum": 1,
       "description": "Optional cap on GrokCli turns (integer >= 1). The worker computes a budget of 1, or of its host-local approved budget only when approved is true and from is a trusted sender. maxTurns may only lower that budget; it is clamped and can never raise it. Omit to use the budget as-is."
     },
+    "sessionRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional agent session id to resume (a session an earlier request started on the same worker). Omit to start a new session."
+    },
     "body": {
       "type": "string",
       "minLength": 1

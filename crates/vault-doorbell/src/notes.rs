@@ -267,8 +267,20 @@ pub fn request_doc(fm: &Value) -> Value {
     );
     doc.insert("@type".into(), json!("DoorbellRequest"));
     for key in [
-        "id", "from", "to", "mode", "at", "onMiss", "expires", "timeout", "callback", "approved",
-        "maxTurns", "body", "ts",
+        "id",
+        "from",
+        "to",
+        "mode",
+        "at",
+        "onMiss",
+        "expires",
+        "timeout",
+        "callback",
+        "approved",
+        "maxTurns",
+        "sessionRef",
+        "body",
+        "ts",
     ] {
         if let Some(v) = fm.get(key) {
             if !v.is_null() {
@@ -826,5 +838,62 @@ mod tests {
         assert_eq!(result_status("Expired"), "Blocked");
         assert_eq!(result_status("Timeout"), "Error");
         assert_eq!(result_status("Error"), "Error");
+    }
+
+    #[test]
+    fn request_note_session_ref_is_kept_and_empty_one_is_rejected() {
+        let t = tempfile::tempdir().unwrap();
+        let s = DirNoteWriter {
+            root: t.path().into(),
+        };
+        let r = "Agents/Requests/2026-12";
+        put(
+            t.path(),
+            &format!("{r}/plain-20261207-1330.md"),
+            &note("plain-20261207-1330", "towerx-qwen", ""),
+        );
+        put(
+            t.path(),
+            &format!("{r}/resume-20261207-1330.md"),
+            &note(
+                "resume-20261207-1330",
+                "towerx-qwen",
+                "sessionRef: sess-7\n",
+            ),
+        );
+        put(
+            t.path(),
+            &format!("{r}/empty-20261207-1330.md"),
+            &note("empty-20261207-1330", "towerx-qwen", "sessionRef: \"\"\n"),
+        );
+        let found = scan(&s, "towerx-qwen", at(NOW), Duration::from_secs(180));
+        let mut seen = std::collections::BTreeMap::new();
+        for f in &found {
+            match f {
+                Found::Run(job) => {
+                    seen.insert(job.req.id.clone(), Ok(job.req.session_ref.clone()));
+                }
+                Found::Bad(bad) => {
+                    seen.insert(bad.id.clone(), Err(bad.reason.clone()));
+                }
+            }
+        }
+        assert_eq!(seen.get("plain-20261207-1330"), Some(&Ok(None)));
+        assert_eq!(
+            seen.get("resume-20261207-1330"),
+            Some(&Ok(Some("sess-7".to_string())))
+        );
+        match seen.get("empty-20261207-1330") {
+            Some(Err(reason)) => assert!(reason.contains("schema validation"), "{reason}"),
+            other => panic!("empty sessionRef should be a bad note, got {other:?}"),
+        }
+
+        let fm = frontmatter(&note(
+            "x-20261207-1330",
+            "towerx-qwen",
+            "sessionRef: sess-7\n",
+        ))
+        .unwrap();
+        assert_eq!(request_doc(&fm)["sessionRef"], "sess-7");
     }
 }

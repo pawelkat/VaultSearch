@@ -125,6 +125,7 @@ fn vocab_term(name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::model::{callback_document, worker_snapshot, CONTEXT_URL};
+    use serde_json::json;
 
     #[test]
     fn worker_terms_use_the_local_context() {
@@ -190,5 +191,20 @@ mod tests {
         doc["@context"] = ctx["@context"].clone();
         assert!(type_iri(&doc).is_ok());
         assert!(predicate_iris(&doc).is_ok());
+    }
+
+    #[test]
+    fn session_ref_maps_to_the_ontology_term() {
+        let doc = json!({
+            "@context": CONTEXT_URL,
+            "@type": "DoorbellRequest",
+            "id": "req-1",
+            "sessionRef": "sess-1"
+        });
+        let terms = predicate_iris(&doc).unwrap();
+        assert_eq!(
+            terms.get("sessionRef").map(String::as_str),
+            Some("https://pawelkat.github.io/vault-ontology/ns#sessionRef")
+        );
     }
 }

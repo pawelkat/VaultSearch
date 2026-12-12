@@ -238,4 +238,47 @@ mod tests {
         assert_eq!(grok["requestKey"], "vault/request/towerx-grok");
         assert!(grok.get("rpcKey").is_none());
     }
+
+    #[test]
+    fn session_ref_is_optional_and_must_be_a_non_empty_string() {
+        // vault-ontology #21 (6c53d60): optional sessionRef, string, minLength 1.
+        let plain = request("Now");
+        validate_request(&plain).unwrap();
+        assert!(plain.get("sessionRef").is_none());
+
+        let mut with = request("Now");
+        with["sessionRef"] = json!("who-is-simon-20261130-1349");
+        validate_request(&with).unwrap();
+
+        for bad in [json!(""), json!(7), json!(null), json!(["a"])] {
+            let mut doc = request("Now");
+            doc["sessionRef"] = bad.clone();
+            assert!(
+                validate_request(&doc).is_err(),
+                "sessionRef {bad} must be rejected"
+            );
+        }
+
+        // Still closed: an unknown field is rejected as before.
+        let mut unknown = request("Now");
+        unknown["sessionRefs"] = json!("x");
+        assert!(validate_request(&unknown).is_err());
+    }
+
+    #[test]
+    fn request_note_session_ref_is_optional_and_non_empty() {
+        let note = json!({
+            "id": "a-20261207-1330", "from": "coordek", "to": "towerx-qwen",
+            "mode": "WhenAvailable", "expires": "PT48H", "body": "ping", "status": "Sent"
+        });
+        validate_request_note(&note).unwrap();
+        let mut with = note.clone();
+        with["sessionRef"] = json!("sess-1");
+        validate_request_note(&with).unwrap();
+        for bad in [json!(""), json!(7)] {
+            let mut doc = note.clone();
+            doc["sessionRef"] = bad.clone();
+            assert!(validate_request_note(&doc).is_err(), "sessionRef {bad}");
+        }
+    }
 }

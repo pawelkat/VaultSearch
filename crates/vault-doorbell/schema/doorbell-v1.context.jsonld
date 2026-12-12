@@ -64,6 +64,9 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#onMiss",
       "@type": "@vocab"
     },
+    "sessionRef": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#sessionRef"
+    },
     "timeout": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#timeout",
       "@type": "xsd:duration"
