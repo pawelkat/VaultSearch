@@ -24,8 +24,31 @@
       "@type": "@id",
       "@container": "@set"
     },
+    "behindHubCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#behindHubCount",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "binaryVersion": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#binaryVersion"
+    },
+    "catchUpDone": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpDone",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "catchUpErrorMessage": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpErrorMessage"
+    },
+    "catchUpErrorReason": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpErrorReason",
+      "@type": "@vocab"
+    },
+    "catchUpState": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpState",
+      "@type": "@vocab"
+    },
+    "catchUpTotal": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpTotal",
+      "@type": "xsd:nonNegativeInteger"
     },
     "codeRoot": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#codeRoot"
@@ -44,6 +67,10 @@
     "endpointUrl": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#endpointUrl",
       "@type": "xsd:anyURI"
+    },
+    "fileCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#fileCount",
+      "@type": "xsd:nonNegativeInteger"
     },
     "fileFormat": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#fileFormat"
@@ -73,6 +100,23 @@
     "huggingFaceRepo": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#huggingFaceRepo"
     },
+    "installedOn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#installedOn",
+      "@type": "@id"
+    },
+    "installedSoftware": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#hasInstalledSoftware",
+      "@type": "@id",
+      "@container": "@set"
+    },
+    "lastPublishAt": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#lastPublishAt",
+      "@type": "xsd:dateTime"
+    },
+    "lastSyncAt": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#lastSyncAt",
+      "@type": "xsd:dateTime"
+    },
     "launchCommand": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#launchCommand"
     },
@@ -83,6 +127,10 @@
     "listenEndpoints": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#listenEndpoint",
       "@container": "@set"
+    },
+    "liveCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#liveCount",
+      "@type": "xsd:nonNegativeInteger"
     },
     "maxTokensSuggest": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
@@ -98,6 +146,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#nCtx",
       "@type": "xsd:positiveInteger"
     },
+    "noteCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#noteCount",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "observedAt": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#observedAt",
       "@type": "xsd:dateTime"
@@ -110,6 +162,10 @@
     },
     "parameterSize": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#parameterSize"
+    },
+    "pendingChangeCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#pendingChangeCount",
+      "@type": "xsd:nonNegativeInteger"
     },
     "permissionMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#permissionMode"
@@ -135,6 +191,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ready",
       "@type": "xsd:boolean"
     },
+    "release": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#installedRelease",
+      "@type": "@id"
+    },
     "requiresService": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requiresService",
       "@type": "@vocab",
@@ -142,6 +202,10 @@
     },
     "resumableSessions": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#resumableSessions",
+      "@type": "xsd:boolean"
+    },
+    "running": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#running",
       "@type": "xsd:boolean"
     },
     "runsRelease": {
@@ -164,6 +228,26 @@
     "snapshotOf": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#snapshotOf",
       "@type": "@id"
+    },
+    "software": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#ofSoftware",
+      "@type": "@id"
+    },
+    "startedAt": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#startedAt",
+      "@type": "xsd:dateTime"
+    },
+    "storedCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#storedCount",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "syncProgram": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#syncProgram",
+      "@type": "@id"
+    },
+    "tombstoneCount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#tombstoneCount",
+      "@type": "xsd:nonNegativeInteger"
     },
     "transport": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#transport",

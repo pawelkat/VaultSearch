@@ -27,8 +27,20 @@ use vault_search::{
 
 use crate::embed::HttpEmbedder;
 
+/// <crate version>+<git short sha> of this build (build.rs).
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("VAULT_SEARCHD_GIT"));
+
+/// Build string in the status reply: vault-searchd <BUILD_VERSION>.
+pub fn build_string() -> String {
+    format!("vault-searchd {BUILD_VERSION}")
+}
+
 #[derive(Parser)]
-#[command(name = "vault-searchd", about = "Keep a vault embedding index warm")]
+#[command(
+    name = "vault-searchd",
+    version = BUILD_VERSION,
+    about = "Keep a vault embedding index warm"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -422,6 +434,7 @@ fn status(app: &App) -> IpcResponse {
         sync: app.sync.lock().ok().map(|s| s.clone()),
         watch: app.watch.lock().ok().map(|w| w.clone()),
         graph_triples: app.graph_on.then(|| app.graph.triple_count().unwrap_or(0)),
+        build: Some(build_string()),
         graph_files: app.graph_on.then(|| {
             app.graph
                 .loaded_files()

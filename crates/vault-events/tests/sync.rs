@@ -169,6 +169,8 @@ fn start_agent_opts(
         caps_model_env: None,
         caps_allowlist: None,
         caps_fragments: None,
+        caps_status: true,
+        caps_proxy_url: "http://127.0.0.1:1".into(),
         host_doorbell: false,
     };
     let task = tokio::spawn(async move {
@@ -1019,5 +1021,94 @@ async fn catch_up_does_not_conflict_on_stale_ancestor() {
     );
     a.stop().await;
     b.stop().await;
+    hub.stop().await;
+}
+
+async fn caps_doc(port: u16, key: &str) -> Option<serde_json::Value> {
+    let s = open_client(port).await;
+    let replies = s.get(key).timeout(Duration::from_secs(5)).await.unwrap();
+    let mut out = None;
+    while let Ok(reply) = replies.recv_async().await {
+        if let Ok(sample) = reply.result() {
+            out = serde_json::from_slice(&sample.payload().to_bytes()).ok();
+            break;
+        }
+    }
+    s.close().await.unwrap();
+    out
+}
+
+fn node<'a>(doc: &'a serde_json::Value, ty: &str) -> Option<&'a serde_json::Value> {
+    doc["@graph"].as_array()?.iter().find(|n| n["@type"] == ty)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caps_carry_agent_and_hub_sync_status() {
+    let root = tempfile::tempdir().unwrap();
+    let (hub_dir, va, sa) = (
+        root.path().join("hub"),
+        root.path().join("vault-a"),
+        root.path().join("state-a"),
+    );
+    std::fs::create_dir_all(va.join("Notes")).unwrap();
+    std::fs::write(va.join("Notes/seed.md"), "seed\n").unwrap();
+    let port = free_port();
+    let hub = start_hub(&hub_dir, port);
+    hub_ready(port).await;
+    let a = start_agent(&va, &sa, "dev-a", port);
+    agents_online(port, &["dev-a"]).await;
+    std::fs::write(va.join("Notes/x.md"), "hello\n").unwrap();
+    std::fs::write(va.join("Notes/pic.png"), "png").unwrap();
+
+    // Agent: idle after its catch-up, counts its synced files, sent changes.
+    let t = Instant::now();
+    let agent_doc = loop {
+        if let Some(doc) = caps_doc(port, "vault/caps/dev-a").await {
+            let ok = node(&doc, "AgentSyncStatus").is_some_and(|n| {
+                n["catchUpState"] == "CatchUpIdle"
+                    && n["fileCount"] == 3
+                    && n.get("lastPublishAt").is_some()
+            });
+            if ok {
+                break doc;
+            }
+        }
+        assert!(t.elapsed() < T, "no idle AgentSyncStatus with 3 files");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    vault_doorbell::validate_caps(&agent_doc).expect("agent caps valid");
+    let sync = node(&agent_doc, "AgentSyncStatus").unwrap();
+    assert_eq!(sync["noteCount"], 2);
+    assert_eq!(sync["behindHubCount"], 0);
+    let inv = node(&agent_doc, "SoftwareInventory").expect("inventory");
+    let ve = format!(
+        "{}dev-a-vault-events-installed",
+        vault_events::caps::ID_BASE
+    );
+    assert!(inv["installedSoftware"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == &serde_json::json!(ve)));
+    assert_eq!(sync["syncProgram"], serde_json::json!(ve));
+
+    // Hub: its own key, counts from the store.
+    let t = Instant::now();
+    let hub_doc = loop {
+        if let Some(doc) = caps_doc(port, "vault/caps/test-hub-hub").await {
+            if node(&doc, "HubSyncStatus").is_some_and(|n| n["liveCount"] == 3) {
+                break doc;
+            }
+        }
+        assert!(t.elapsed() < T, "no HubSyncStatus with 3 live files");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    vault_doorbell::validate_caps(&hub_doc).expect("hub caps valid");
+    let h = node(&hub_doc, "HubSyncStatus").unwrap();
+    assert_eq!(h["storedCount"], 3);
+    assert_eq!(h["tombstoneCount"], 0);
+    assert!(h.get("lastSyncAt").is_some());
+
+    a.stop().await;
     hub.stop().await;
 }

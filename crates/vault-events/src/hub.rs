@@ -194,6 +194,18 @@ pub async fn run(
     );
     let hub_build = format!("vault-events {}", net::build_version());
     tracing::info!("hub {} build {hub_build}", opts.name);
+    // Sync status on vault/caps/<name>-hub (HubSyncStatus). A failure must
+    // not stop the hub.
+    let _hub_caps =
+        match crate::sync_status::serve_hub(&session, &opts.name, hub_build.clone(), store.clone())
+            .await
+        {
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::warn!("hub caps queryable not declared: {e}");
+                None
+            }
+        };
     // Callback bridge shares this session when VAULT_DOORBELL_BRIDGE=1. A
     // lock keeps only one of the hub or the agent running it. A failure
     // must not stop the hub.

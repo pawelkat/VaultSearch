@@ -8,6 +8,7 @@ Reads a vault note, appends the current Europe/Zurich date, and forwards
     python3 contrib/chat_proxy.py
 
     python3 contrib/chat_proxy.py --self-test
+    python3 contrib/chat_proxy.py --version
 """
 
 from __future__ import annotations
@@ -24,6 +25,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
+
+PROXY_VERSION = "0.1.0"
+
+
+def git_build(script: Path | None = None) -> str:
+    """Build id: 0.1.0+<short sha> of the git checkout this file runs from.
+
+    The systemd unit runs it straight from the VaultSearch checkout, so the
+    commit identifies the code. -dirty is added when this file has
+    uncommitted changes. A copy outside git (or no git binary) reports the
+    bare version, which caps shows as "version unknown".
+    """
+    script = (script or Path(__file__)).resolve()
+    where = ["git", "-C", str(script.parent)]
+    try:
+        head = subprocess.run(
+            where + ["rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if head.returncode != 0 or not head.stdout.strip():
+            return PROXY_VERSION
+        sha = head.stdout.strip()
+        dirty = subprocess.run(
+            where + ["status", "--porcelain", "--untracked-files=no", "--", script.name],
+            capture_output=True, text=True, timeout=5,
+        )
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            return f"{PROXY_VERSION}+{sha}-dirty"
+        return f"{PROXY_VERSION}+{sha}"
+    except (OSError, subprocess.SubprocessError):
+        return PROXY_VERSION
+
+
+BUILD = git_build()
 
 HOST = os.environ.get("BIND", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8082"))
@@ -711,6 +746,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
         searchd_ok, searchd_detail = vault_searchd_ok()
         code, body = health_verdict(llama_status, searchd_ok)
+        body["build"] = BUILD
         if not searchd_ok:
             body["vault_searchd_detail"] = searchd_detail
         data = json.dumps(body).encode("utf-8")
@@ -861,6 +897,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def self_test() -> None:
+    assert re.fullmatch(r"0\.1\.0(\+[0-9a-f]{7}(-dirty)?)?", BUILD), BUILD
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "chat_proxy.py"
+        copy.write_text("# copy outside git\n")
+        assert git_build(copy) == PROXY_VERSION
     fixed = datetime(2026, 10, 31, 15, 0, tzinfo=ZONE)
     block = date_block(fixed)
     assert "Current date: 2026-10-31 (Saturday)" in block
@@ -1205,6 +1247,9 @@ def self_test() -> None:
 
 
 def main() -> None:
+    if "--version" in sys.argv:
+        print(f"chat_proxy {BUILD}")
+        return
     if "--self-test" in sys.argv:
         self_test()
         return

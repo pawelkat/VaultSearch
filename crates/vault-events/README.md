@@ -549,6 +549,57 @@ The bundled `caps-v2.schema.json`, `caps-v2.context.jsonld` and
 `ee5e6e5`, which adds `CodingAgentProvider`. That PR was not merged when
 they were copied; refresh them when it merges.
 
+## Sync status and software inventory in caps
+
+Terms from vault-ontology #20 (merged as 9624f2a). The bundled
+crates/vault-doorbell/schema/caps-v2.schema.json and the context are copied
+from that commit, so caps-get accepts the new node types.
+
+**Agent** (vault/caps/<device>): every caps reply also carries
+
+- one AgentSyncStatus (vid:<device>-agent-sync): catchUpState (Idle, Running
+  with catchUpDone of catchUpTotal, or Error), lastSyncAt (last finished
+  catch-up or applied incoming change), lastPublishAt (last own change sent),
+  behindHubCount (notes the last catch-up could not fetch),
+  pendingChangeCount (changes waiting for the debounce), noteCount and
+  fileCount. fileCount counts the files vault-events syncs (tracked synced
+  paths, deletions left out), so it compares with the hub's liveCount, not
+  with every file on disk. Before the first catch-up ends the state is
+  CatchUpRunning 0 of 0.
+- With CatchUpError, catchUpErrorReason is one of the SyncErrorReason
+  individuals: SyncErrorNoHubAnswered (fetch_index got no reply),
+  SyncErrorReplyUnreadable (a catch-up query or its reply failed),
+  SyncErrorApplyFailed (on_incoming_with failed), SyncErrorStateNotSaved
+  (save_if_dirty failed) or SyncErrorOther. catchUpErrorMessage is a fixed
+  phrase per reason, never a log line or exception text.
+- one SoftwareInventory (vid:<device>-software) with an InstalledSoftware
+  entry per program it can see: vault-events (this process, running since its
+  start), vault-searchd (status request on --caps-search-socket, release from
+  its build field), the Qwen chat proxy (GET /health on --caps-proxy-url,
+  default http://127.0.0.1:8082, release from its build field) and
+  llama-server (GET /health, and /props build_info, on --caps-llama-url). The
+  release IRI is release-<program>-<short sha> (llama-server:
+  release-llama-server-b<build>) and is left out when the build is dirty,
+  unknown or not reported. On a host with --caps-endpoint (the search
+  provider) a search program that does not answer is listed as stopped;
+  elsewhere it is left out, because it may not be installed there.
+
+--no-caps-status turns all of this off.
+
+**Hub**: the hub answers its own key, vault/caps/<name>-hub
+(vault/caps/box-hub on the box), with one HubSyncStatus (vid:<name>-hub-sync,
+publishedOn vid:<name>): storedCount, liveCount and tombstoneCount (the same
+numbers as index --summary) and lastSyncAt (last event stored by this hub
+process). The box agent does not relay it. It has no syncProgram: the box
+agent already publishes vid:box-software, and a second inventory with the
+same IRI from the hub would clash.
+
+**Builds**: vault-searchd --version and its status reply give
+vault-searchd <version>+<short sha> (build.rs, like vault-events).
+contrib/chat_proxy.py --version prints chat_proxy 0.1.0+<short sha> of the
+checkout it runs from (-dirty when the file has local changes, bare 0.1.0
+outside git), and /health returns it as build.
+
 ## vault-searchd
 
 No code change needed. The agent writes through temp file + rename inside
