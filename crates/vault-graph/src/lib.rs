@@ -6,15 +6,29 @@
 //! * default: in-memory store only (`Store::new`), no RocksDB.
 //! * `rocksdb`: additionally `VaultGraph::open(path)` for the on-disk store.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use oxigraph::io::{RdfFormat, RdfParser};
 use oxigraph::model::{GraphName, NamedNode, Quad, Term};
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
+
+mod note;
+mod querylang;
+mod snapshot;
+mod tags;
+
+pub use note::{graph_source_kind, turtle_subject_chunks, GraphSourceKind};
+pub use querylang::{
+    chip_sparql, compare_query_text, compile_json_query, lexical_short_ids, note_schema_card,
+    QuerySizeCompare, ShortId,
+};
+pub use snapshot::{decode_snapshot_file, encode_snapshot_file, sha256_hex};
+pub use tags::{cosine, rank_vectors, tags_shacl, SUGGESTED_GRAPH};
 
 uniffi::setup_scaffolding!();
 
@@ -49,6 +63,22 @@ pub struct FileInfo {
     pub triples: u64,
 }
 
+/// N-Quads dump plus `path<TAB>sha256` lines for the files that produced it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GraphSnapshot {
+    pub manifest: String,
+    pub nquads: String,
+}
+
+/// One Gemma (or other) tag suggestion. Stored only in [`SUGGESTED_GRAPH`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TagSuggestion {
+    pub tag: String,
+    pub target_iri: String,
+    pub score: f64,
+    pub suggested_by: String,
+}
+
 /// Outcome of `load_file`.
 #[derive(Debug, uniffi::Record)]
 pub struct FileLoadReport {
@@ -71,6 +101,17 @@ pub struct QueryRows {
 pub struct VaultGraph {
     store: Store,
     variant: String,
+    hashes: Mutex<BTreeMap<String, String>>,
+    questions: Mutex<VecDeque<(String, String)>>,
+}
+
+fn assemble(store: Store, variant: String) -> VaultGraph {
+    VaultGraph {
+        store,
+        variant,
+        hashes: Mutex::new(BTreeMap::new()),
+        questions: Mutex::new(VecDeque::new()),
+    }
 }
 
 fn term_str(t: &Term) -> String {
@@ -87,20 +128,20 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
+fn normalize_question(question: &str) -> String {
+    question
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 const FILE_GRAPH_PREFIX: &str = "urn:vault:file:";
 
 /// Graph IRI for a vault path. Anything outside `[A-Za-z0-9-._~/:]` is percent-encoded so any
 /// path (spaces, umlauts, `#`) yields a valid IRI; `file_path_of` reverses it.
 fn file_graph_iri(path: &str) -> String {
-    let mut out = String::from(FILE_GRAPH_PREFIX);
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    format!("{FILE_GRAPH_PREFIX}{}", note::encode_path(path))
 }
 
 fn file_path_of(graph_iri: &str) -> Option<String> {
@@ -136,14 +177,43 @@ impl VaultGraph {
             .with_default_graph(GraphName::NamedNode(graph));
         let mut loader = self.store.bulk_loader();
         loader.load_from_slice(parser, ttl).map_err(err)?;
-        loader.commit().map_err(err)
+        loader.commit().map_err(err)?;
+        self.remember(name, ttl);
+        Ok(())
+    }
+
+    fn asserted_graphs(&self) -> Result<Vec<GraphName>, GraphError> {
+        let mut out = Vec::new();
+        for g in self.store.named_graphs() {
+            let g = g.map_err(err)?;
+            let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g else {
+                continue;
+            };
+            if n.as_str() == tags::SUGGESTED_GRAPH {
+                continue;
+            }
+            out.push(GraphName::NamedNode(n));
+        }
+        Ok(out)
+    }
+
+    fn remember(&self, path: &str, bytes: &[u8]) {
+        if let Ok(mut map) = self.hashes.lock() {
+            map.insert(path.to_string(), snapshot::sha256_hex(bytes));
+        }
     }
 
     fn run(&self, sparql: &str) -> Result<QueryRows, GraphError> {
+        self.run_limited(sparql, 10_000)
+    }
+
+    fn run_limited(&self, sparql: &str, max_rows: usize) -> Result<QueryRows, GraphError> {
         let t0 = Instant::now();
         let mut prepared = SparqlEvaluator::new().parse_query(sparql).map_err(err)?;
-        // One named graph per source file; queries see them all as the default graph.
-        prepared.dataset_mut().set_default_graph_as_union();
+        // Named graphs are the default graph, except the suggestion graph,
+        // which must not mix with asserted facts.
+        let graphs = self.asserted_graphs()?;
+        prepared.dataset_mut().set_default_graph(graphs);
         let results = prepared.on_store(&self.store).execute().map_err(err)?;
         let mut vars = Vec::new();
         let mut rows = Vec::new();
@@ -155,6 +225,9 @@ impl VaultGraph {
                     .map(|v| v.as_str().to_owned())
                     .collect();
                 for sol in solutions {
+                    if rows.len() >= max_rows {
+                        break;
+                    }
                     let sol = sol.map_err(err)?;
                     rows.push(
                         vars.iter()
@@ -170,6 +243,9 @@ impl VaultGraph {
             QueryResults::Graph(triples) => {
                 vars = vec!["s".into(), "p".into(), "o".into()];
                 for t in triples {
+                    if rows.len() >= max_rows {
+                        break;
+                    }
                     let t = t.map_err(err)?;
                     rows.push(vec![
                         t.subject.to_string(),
@@ -192,14 +268,12 @@ impl VaultGraph {
     /// In-memory store (works in every build).
     #[uniffi::constructor]
     pub fn new_in_memory() -> Result<Arc<Self>, GraphError> {
-        Ok(Arc::new(Self {
-            store: Store::new().map_err(err)?,
-            variant: if cfg!(feature = "rocksdb") {
-                "in-memory (lib built with rocksdb)".into()
-            } else {
-                "in-memory (no rocksdb)".into()
-            },
-        }))
+        let variant = if cfg!(feature = "rocksdb") {
+            "in-memory (lib built with rocksdb)".into()
+        } else {
+            "in-memory (no rocksdb)".into()
+        };
+        Ok(Arc::new(assemble(Store::new().map_err(err)?, variant)))
     }
 
     /// RocksDB-backed on-disk store at `path`. Only available when built with `--features rocksdb`.
@@ -207,10 +281,10 @@ impl VaultGraph {
     pub fn open_on_disk(path: String) -> Result<Arc<Self>, GraphError> {
         #[cfg(feature = "rocksdb")]
         {
-            Ok(Arc::new(Self {
-                store: Store::open(&path).map_err(err)?,
-                variant: "rocksdb on-disk".into(),
-            }))
+            Ok(Arc::new(assemble(
+                Store::open(&path).map_err(err)?,
+                "rocksdb on-disk".into(),
+            )))
         }
         #[cfg(not(feature = "rocksdb"))]
         {
@@ -255,6 +329,7 @@ impl VaultGraph {
         self.store.remove_named_graph(&graph).map_err(err)?;
         self.store.insert_named_graph(&graph).map_err(err)?;
         self.store.extend(quads).map_err(err)?;
+        self.remember(&path, ttl.as_bytes());
         // Duplicate triples inside one document collapse, so report what the store really holds.
         let stored = self.file_triple_count(path.clone())?;
         Ok(FileLoadReport {
@@ -264,11 +339,113 @@ impl VaultGraph {
         })
     }
 
+    /// Map one markdown note into its named graph (frontmatter, links, tags, folder, dates).
+    pub fn load_note(&self, path: String, markdown: String) -> Result<FileLoadReport, GraphError> {
+        let t0 = Instant::now();
+        let quads = note::note_quads(&path, &markdown).map_err(err)?;
+        let graph = check_iri(&file_graph_iri(&path))?;
+        self.store.remove_named_graph(&graph).map_err(err)?;
+        self.store.insert_named_graph(&graph).map_err(err)?;
+        self.store.extend(quads).map_err(err)?;
+        self.remember(&path, markdown.as_bytes());
+        let stored = self.file_triple_count(path.clone())?;
+        Ok(FileLoadReport {
+            path,
+            triples: stored,
+            elapsed_ms: ms(t0),
+        })
+    }
+
+    /// sha256 of the bytes last loaded for `path`, if any.
+    pub fn file_hash(&self, path: String) -> Option<String> {
+        self.hashes.lock().ok().and_then(|m| m.get(&path).cloned())
+    }
+
+    /// N-Quads of every graph, plus the path/sha256 manifest.
+    pub fn snapshot(&self) -> Result<GraphSnapshot, GraphError> {
+        let mut buf = Vec::new();
+        self.store
+            .dump_to_writer(RdfFormat::NQuads, &mut buf)
+            .map_err(err)?;
+        let nquads = String::from_utf8(buf).map_err(err)?;
+        let map = self.hashes.lock().map_err(|_| err("hash lock"))?;
+        let mut manifest = String::new();
+        for (path, hash) in map.iter() {
+            manifest.push_str(path);
+            manifest.push('\t');
+            manifest.push_str(hash);
+            manifest.push('\n');
+        }
+        Ok(GraphSnapshot { manifest, nquads })
+    }
+
+    /// Replace the store with a snapshot. On a bad N-Quads payload the store is left empty.
+    pub fn restore(&self, snap: GraphSnapshot) -> Result<(), GraphError> {
+        let pairs = snapshot::parse_manifest(&snap.manifest).map_err(err)?;
+        self.store.clear().map_err(err)?;
+        if !snap.nquads.trim().is_empty() {
+            if let Err(e) = self
+                .store
+                .load_from_slice(RdfFormat::NQuads, snap.nquads.as_bytes())
+            {
+                let _ = self.store.clear();
+                return Err(err(e));
+            }
+        }
+        let mut map = self.hashes.lock().map_err(|_| err("hash lock"))?;
+        map.clear();
+        map.extend(pairs);
+        Ok(())
+    }
+
+    /// Replace the suggestion graph. Asserted note graphs are not touched.
+    pub fn replace_tag_suggestions(&self, items: Vec<TagSuggestion>) -> Result<u64, GraphError> {
+        let quads = tags::suggestion_quads(&items).map_err(err)?;
+        let n = quads.len() as u64;
+        let graph = check_iri(tags::SUGGESTED_GRAPH)?;
+        self.store.remove_named_graph(&graph).map_err(err)?;
+        if !quads.is_empty() {
+            self.store.insert_named_graph(&graph).map_err(err)?;
+            self.store.extend(quads).map_err(err)?;
+        }
+        Ok(n)
+    }
+
+    /// Remember a question that compiled. At most 32, newest kept.
+    pub fn remember_question(&self, question: String, json: String) {
+        let key = normalize_question(&question);
+        if key.is_empty() || json.trim().is_empty() {
+            return;
+        }
+        let Ok(mut cache) = self.questions.lock() else {
+            return;
+        };
+        cache.retain(|(k, _)| k != &key);
+        cache.push_back((key, json));
+        while cache.len() > 32 {
+            cache.pop_front();
+        }
+    }
+
+    /// JSON previously remembered for this question, if any.
+    pub fn cached_question(&self, question: String) -> Option<String> {
+        let key = normalize_question(&question);
+        let cache = self.questions.lock().ok()?;
+        cache
+            .iter()
+            .rev()
+            .find(|(k, _)| k == &key)
+            .map(|(_, v)| v.clone())
+    }
+
     /// Drop a file's graph. Returns how many triples it held (0 if it was not loaded).
     pub fn remove_file(&self, path: String) -> Result<u64, GraphError> {
         let graph = check_iri(&file_graph_iri(&path))?;
-        let n = self.file_triple_count(path)?;
+        let n = self.file_triple_count(path.clone())?;
         self.store.remove_named_graph(&graph).map_err(err)?;
+        if let Ok(mut map) = self.hashes.lock() {
+            map.remove(&path);
+        }
         Ok(n)
     }
 
@@ -399,16 +576,22 @@ impl VaultGraph {
         Ok(self.store.len().map_err(err)? as u64)
     }
 
-    /// Run any SPARQL 1.1 query (SELECT / ASK / CONSTRUCT / DESCRIBE-less).
+    /// Run any SPARQL 1.1 query (SELECT / ASK / CONSTRUCT). At most 10_000 rows.
     pub fn query(&self, sparql: String) -> Result<QueryRows, GraphError> {
         self.run(&sparql)
+    }
+
+    /// Like [`query`](Self::query), but stops after `max_rows` (capped at 10_000).
+    pub fn query_limited(&self, sparql: String, max_rows: u32) -> Result<QueryRows, GraphError> {
+        let cap = (max_rows as usize).clamp(1, 10_000);
+        self.run_limited(&sparql, cap)
     }
 
     /// Everything stated about `iri` as subject, with the file (graph) each statement came from.
     pub fn definition_of(&self, iri: String) -> Result<QueryRows, GraphError> {
         let n = check_iri(&iri)?;
         self.run(&format!(
-            "SELECT ?g ?p ?o WHERE {{ GRAPH ?g {{ {n} ?p ?o }} }} ORDER BY ?g ?p ?o"
+            "SELECT ?g ?p ?o WHERE {{ GRAPH ?g {{ {n} ?p ?o }} FILTER(?g != <{SUGGESTED_GRAPH}>) }} ORDER BY ?g ?p ?o"
         ))
     }
 
@@ -416,7 +599,7 @@ impl VaultGraph {
     pub fn usages(&self, iri: String) -> Result<QueryRows, GraphError> {
         let n = check_iri(&iri)?;
         self.run(&format!(
-            "SELECT ?g ?s ?p WHERE {{ GRAPH ?g {{ {{ ?s ?p {n} }} UNION {{ ?s {n} ?o . BIND({n} AS ?p) }} }} }} ORDER BY ?g ?s ?p"
+            "SELECT ?g ?s ?p WHERE {{ GRAPH ?g {{ {{ ?s ?p {n} }} UNION {{ ?s {n} ?o . BIND({n} AS ?p) }} }} FILTER(?g != <{SUGGESTED_GRAPH}>) }} ORDER BY ?g ?s ?p"
         ))
     }
 

@@ -1,4 +1,5 @@
 mod embed;
+mod graph;
 mod status;
 mod sync;
 mod watch;
@@ -15,6 +16,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
+use vault_graph::VaultGraph;
 use vault_rclone::reindex::ReindexReply;
 use vault_rclone::SystemRunner;
 use vault_search::{
@@ -79,6 +81,14 @@ struct ServeArgs {
     /// Coalesce vault change events for this long before reindexing.
     #[arg(long, default_value_t = 500, value_name = "MS")]
     watch_debounce_ms: u64,
+    /// Do not keep the in-memory SPARQL graph (notes and `.ttl`).
+    #[arg(long)]
+    no_graph: bool,
+    /// After each graph pass, embed unmapped tag names and store the top
+    /// class matches in the suggestion graph. Off unless set: it shares the
+    /// embedder with note chunking.
+    #[arg(long)]
+    graph_suggest: bool,
 }
 
 #[derive(clap::Args)]
@@ -180,6 +190,10 @@ struct App {
     last_error: Mutex<Option<String>>,
     sync: Arc<Mutex<IpcSyncStatus>>,
     watch: Arc<Mutex<IpcWatchStatus>>,
+    graph: Arc<VaultGraph>,
+    graph_on: bool,
+    graph_path: PathBuf,
+    graph_suggest: bool,
 }
 
 fn serve(args: ServeArgs) -> Result<(), String> {
@@ -190,6 +204,32 @@ fn serve(args: ServeArgs) -> Result<(), String> {
     require_index_outside_vault(&vault, &args.index).map_err(|e| e.to_string())?;
     let index = Index::open(&args.index, args.dim).map_err(|e| e.to_string())?;
     let embedder = HttpEmbedder::new(&args.embed_url)?;
+    let graph = VaultGraph::new_in_memory().map_err(|e| e.to_string())?;
+    let graph_path = graph::snapshot_path(&args.index);
+    if !args.no_graph {
+        match graph::load_snapshot(&graph_path, &graph) {
+            Ok(true) => eprintln!(
+                "vault-searchd: restored graph snapshot {}",
+                graph_path.display()
+            ),
+            Ok(false) => {}
+            Err(err) => {
+                let bak = PathBuf::from(format!("{}.bak", graph_path.display()));
+                if graph_path.is_file() {
+                    if let Err(copy_err) = std::fs::copy(&graph_path, &bak) {
+                        eprintln!("vault-searchd: graph snapshot backup failed: {copy_err}");
+                    } else {
+                        eprintln!(
+                            "vault-searchd: graph snapshot unreadable ({err}); copied to {}",
+                            bak.display()
+                        );
+                    }
+                } else {
+                    eprintln!("vault-searchd: graph snapshot: {err}");
+                }
+            }
+        }
+    }
     let sync_job = sync::job_from_flags(
         args.sync_interval,
         args.no_sync,
@@ -216,6 +256,10 @@ fn serve(args: ServeArgs) -> Result<(), String> {
         last_error: Mutex::new(None),
         sync: Arc::new(Mutex::new(sync::initial_status(sync_job.as_ref()))),
         watch: Arc::new(Mutex::new(watch::off_status(None))),
+        graph,
+        graph_on: !args.no_graph,
+        graph_path,
+        graph_suggest: args.graph_suggest && !args.no_graph,
     });
     let scanner = Arc::clone(&app);
     std::thread::spawn(move || loop {
@@ -311,6 +355,7 @@ fn handle_conn(app: &App, stream: UnixStream) -> Result<(), String> {
         IpcRequest::Search { query, k } => search(app, &query, k),
         IpcRequest::Status => Ok(status(app)),
         IpcRequest::Reindex => reindex(app).map(|_| status(app)),
+        IpcRequest::Sparql { query } => sparql(app, &query),
     };
     let response = match response {
         Ok(response) => response,
@@ -376,8 +421,77 @@ fn status(app: &App) -> IpcResponse {
         embed_url: Some(app.embedder.url().to_string()),
         sync: app.sync.lock().ok().map(|s| s.clone()),
         watch: app.watch.lock().ok().map(|w| w.clone()),
+        graph_triples: app.graph_on.then(|| app.graph.triple_count().unwrap_or(0)),
+        graph_files: app.graph_on.then(|| {
+            app.graph
+                .loaded_files()
+                .map(|f| f.len() as u64)
+                .unwrap_or(0)
+        }),
         ..Default::default()
     }
+}
+
+fn sparql(app: &App, query: &str) -> Result<IpcResponse, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("query is empty".into());
+    }
+    if query.len() > 16_000 {
+        return Err("query is too long".into());
+    }
+    if !app.graph_on {
+        return Err("graph is off (--no-graph)".into());
+    }
+    if sparql_update(query) {
+        return Err("SPARQL updates are not allowed".into());
+    }
+    let rows = app
+        .graph
+        .query_limited(query.to_string(), 200)
+        .map_err(|e| e.to_string())?;
+    Ok(IpcResponse {
+        ok: true,
+        vars: Some(rows.vars),
+        rows: Some(rows.rows),
+        elapsed_ms: Some(rows.elapsed_ms),
+        graph_triples: app.graph.triple_count().ok(),
+        graph_files: app
+            .graph
+            .loaded_files()
+            .ok()
+            .map(|files| files.len() as u64),
+        ..Default::default()
+    })
+}
+
+/// True when the first SPARQL keyword, ignoring prefixes and comments, is an update.
+fn sparql_update(query: &str) -> bool {
+    for line in query.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("prefix ") || lower.starts_with("base ") {
+            continue;
+        }
+        let word = lower.split_whitespace().next().unwrap_or("");
+        return matches!(
+            word,
+            "insert"
+                | "delete"
+                | "load"
+                | "clear"
+                | "drop"
+                | "create"
+                | "move"
+                | "copy"
+                | "add"
+                | "with"
+        );
+    }
+    false
 }
 
 /// In-process reindex for the sync loop, shaped like the socket reply
@@ -415,6 +529,31 @@ fn reindex(app: &App) -> Result<bool, String> {
 }
 
 fn reindex_inner(app: &App) -> Result<(), String> {
+    if app.graph_on {
+        // Graph first: it is milliseconds, embedding is seconds.
+        match graph::sync_graph(&app.vault, &app.graph) {
+            Ok(stats) => {
+                if let Err(err) = graph::save_snapshot(&app.graph_path, &app.graph) {
+                    eprintln!("vault-searchd: graph snapshot: {err}");
+                }
+                if stats.loaded > 0 || stats.removed > 0 || !stats.errors.is_empty() {
+                    eprintln!(
+                        "vault-searchd: graph: loaded={} unchanged={} removed={}",
+                        stats.loaded, stats.unchanged, stats.removed
+                    );
+                }
+                if !stats.errors.is_empty() {
+                    eprintln!("vault-searchd: graph: {}", stats.errors.join("; "));
+                }
+                if app.graph_suggest {
+                    if let Err(err) = graph::suggest_tags(&app.graph, &app.embedder, app.dim) {
+                        eprintln!("vault-searchd: graph suggest: {err}");
+                    }
+                }
+            }
+            Err(err) => eprintln!("vault-searchd: graph: {err}"),
+        }
+    }
     let notes = collect_notes(&app.vault)?;
     let stamps = notes
         .iter()
