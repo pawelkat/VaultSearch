@@ -430,10 +430,22 @@ enum Cmd {
         pong_secs: u64,
     },
     /// Validate a doorbell request file and put it on `vault/request/<to>`.
+    /// With `--wait`, subscribe to the callback first, then put, then wait
+    /// for the callback with the same id (prints it like `doorbell-wait`).
     DoorbellPut {
         file: PathBuf,
         #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
         connect: Vec<String>,
+        /// Subscribe to `vault/callback/<bot>` before putting the request,
+        /// then wait for its callback. The bot is the request's `callback`,
+        /// else its `from`. Use this instead of `doorbell-put` followed by
+        /// `doorbell-wait`: callbacks are not stored, so one published
+        /// before `doorbell-wait` starts (a fast rejection) is missed.
+        #[arg(long)]
+        wait: bool,
+        /// With `--wait`: how long to wait for the callback.
+        #[arg(long, default_value_t = 30, requires = "wait")]
+        timeout_secs: u64,
     },
     /// List or switch this host's llama-server model, with the same
     /// allowlist, quiet hours, lock, and rollback as the `LlamaSwitch`
@@ -441,6 +453,9 @@ enum Cmd {
     #[command(subcommand)]
     Llama(LlamaCmd),
     /// Wait until `vault/callback/<bot>` carries a callback for `id`.
+    /// Only callbacks published after this command has subscribed are seen;
+    /// a fast callback (for example an instant rejection) can be missed.
+    /// To send a request and get its callback, use `doorbell-put --wait`.
     DoorbellWait {
         bot: String,
         id: String,
@@ -1086,11 +1101,28 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             )
             .await
         }
-        Cmd::DoorbellPut { file, connect } => {
+        Cmd::DoorbellPut {
+            file,
+            connect,
+            wait,
+            timeout_secs,
+        } => {
             let bytes = std::fs::read(&file)?;
             let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
             let s = zenoh::open(net::client_config(&connect)?).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
+            if wait {
+                let (key, callback) = vault_doorbell::put_request_and_wait(
+                    &s,
+                    &doc,
+                    Duration::from_secs(timeout_secs.max(1)),
+                )
+                .await?;
+                s.close().await?;
+                eprintln!("put {key}");
+                println!("{}", serde_json::to_string_pretty(&callback)?);
+                return Ok(());
+            }
             let key = vault_doorbell::put_request(&s, &doc).await?;
             s.close().await?;
             println!("put {key}");
@@ -1129,7 +1161,21 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 &id,
                 Duration::from_secs(timeout_secs.max(1)),
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.starts_with("no callback for ") {
+                    format!(
+                        "{msg}: none arrived on vault/callback/{bot} while waiting. Callbacks are \
+                         not stored, so one published before this command subscribed (for example a \
+                         fast rejection) is missed; send the request with `doorbell-put --wait` to \
+                         subscribe before it is put"
+                    )
+                    .into()
+                } else {
+                    e
+                }
+            })?;
             s.close().await?;
             println!("{}", serde_json::to_string_pretty(&doc)?);
             Ok(())

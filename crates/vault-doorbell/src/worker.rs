@@ -1038,34 +1038,116 @@ pub async fn put_request(session: &Session, doc: &Value) -> Result<String, BoxEr
     Ok(key)
 }
 
+/// A subscription to the callbacks of one bot (`vault/callback/<bot>`).
+///
+/// Callbacks are plain puts and nothing stores them, so a callback that is
+/// published before the subscription exists is lost. Declare this before
+/// putting the request ([`put_request_and_wait`]) to close that gap.
+pub struct CallbackWaiter {
+    bot: String,
+    sub: zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>,
+}
+
+impl CallbackWaiter {
+    /// Declare the subscriber on `vault/callback/<bot>`.
+    pub async fn subscribe(session: &Session, bot: &str) -> Result<Self, BoxError> {
+        if !is_slug(bot) {
+            return Err("callback bot is not a slug".into());
+        }
+        let sub = session.declare_subscriber(callback_key(bot)).await?;
+        Ok(Self {
+            bot: bot.to_string(),
+            sub,
+        })
+    }
+
+    /// The bot whose callbacks this waiter receives.
+    pub fn bot(&self) -> &str {
+        &self.bot
+    }
+
+    /// Wait until a valid callback with `id` = `request_id` arrives.
+    pub async fn wait(
+        &self,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, BoxError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("no callback for {request_id}").into());
+            }
+            let sample = tokio::time::timeout(left, self.sub.recv_async())
+                .await
+                .map_err(|_| format!("no callback for {request_id}"))?
+                .map_err(|_| format!("callback subscriber closed for {request_id}"))?;
+            let doc: Value = match serde_json::from_slice(&sample.payload().to_bytes()) {
+                Ok(doc) => doc,
+                Err(_) => continue,
+            };
+            if doc.get("id").and_then(Value::as_str) != Some(request_id) {
+                continue;
+            }
+            validate_callback(&doc)?;
+            return Ok(doc);
+        }
+    }
+}
+
+/// The bot a request's callbacks go to: its `callback` field, else `from`
+/// (the same rule the worker uses).
+pub fn callback_bot_for_request(doc: &Value) -> Result<String, BoxError> {
+    let bot = doc
+        .get("callback")
+        .and_then(Value::as_str)
+        .or_else(|| doc.get("from").and_then(Value::as_str))
+        .filter(|s| is_slug(s))
+        .ok_or("request has no callback bot slug")?;
+    Ok(bot.to_string())
+}
+
+/// Subscribe to the request's callbacks, then put the request, then wait
+/// for the callback with the same `id`. Unlike `put_request` followed by
+/// `wait_callback`, a worker that answers immediately cannot slip its
+/// callback in before the subscriber exists.
+///
+/// Returns the request key and the callback. On timeout the error says the
+/// request was put, because the job may still be running.
+pub async fn put_request_and_wait(
+    session: &Session,
+    doc: &Value,
+    timeout: std::time::Duration,
+) -> Result<(String, Value), BoxError> {
+    validate_request(doc)?;
+    let bot = callback_bot_for_request(doc)?;
+    let request_id = doc
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("request has no id")?
+        .to_string();
+    let waiter = CallbackWaiter::subscribe(session, &bot).await?;
+    let key = put_request(session, doc).await?;
+    let callback = waiter.wait(&request_id, timeout).await.map_err(|e| {
+        format!(
+            "{e} on vault/callback/{bot} within {} s (request was put on {key})",
+            timeout.as_secs()
+        )
+    })?;
+    Ok((key, callback))
+}
+
+/// Wait until `vault/callback/<bot>` carries a callback for `request_id`.
+///
+/// The subscriber is declared when this is called, so a callback published
+/// earlier is not seen. Use [`put_request_and_wait`] to subscribe first.
 pub async fn wait_callback(
     session: &Session,
     bot: &str,
     request_id: &str,
     timeout: std::time::Duration,
 ) -> Result<Value, BoxError> {
-    if !is_slug(bot) {
-        return Err("callback bot is not a slug".into());
-    }
-    let sub = session.declare_subscriber(callback_key(bot)).await?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Err(format!("no callback for {request_id}").into());
-        }
-        let sample = tokio::time::timeout(left, sub.recv_async())
-            .await
-            .map_err(|_| format!("no callback for {request_id}"))?
-            .map_err(|_| format!("callback subscriber closed for {request_id}"))?;
-        let doc: Value = match serde_json::from_slice(&sample.payload().to_bytes()) {
-            Ok(doc) => doc,
-            Err(_) => continue,
-        };
-        if doc.get("id").and_then(Value::as_str) != Some(request_id) {
-            continue;
-        }
-        validate_callback(&doc)?;
-        return Ok(doc);
-    }
+    let waiter = CallbackWaiter::subscribe(session, bot).await?;
+    waiter.wait(request_id, timeout).await
 }
