@@ -268,6 +268,13 @@ enum Cmd {
         /// values (`ready`, `activeSessions`, `nCtx`, ...).
         #[arg(long, default_value_t = caps_fragments::DEFAULT_LIVE_SECS)]
         caps_fragment_live_secs: u64,
+        /// Loopback Qwen chat proxy (chat_proxy.py) probed for the software
+        /// inventory in caps.
+        #[arg(long, default_value = vault_events::sync_status::DEFAULT_PROXY_URL)]
+        caps_proxy_url: String,
+        /// Leave AgentSyncStatus and SoftwareInventory out of caps.
+        #[arg(long)]
+        no_caps_status: bool,
     },
     /// Print one caps v2 document for vault search, after a live probe. Exits.
     Caps {
@@ -578,6 +585,8 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             caps_dir,
             no_caps_dir,
             caps_fragment_live_secs,
+            caps_proxy_url,
+            no_caps_status,
         } => {
             if !claims::valid_writer_name(&program) {
                 return Err(format!("--program {program:?}: use [A-Za-z0-9._-], max 32").into());
@@ -636,6 +645,8 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                     &device_id,
                     caps_fragment_live_secs,
                 ),
+                caps_status: !no_caps_status,
+                caps_proxy_url,
                 host_doorbell: true,
             };
             agent::run(opts, None).await

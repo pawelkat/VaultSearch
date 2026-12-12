@@ -152,6 +152,10 @@ pub struct IpcResponse {
     /// Source files loaded into the graph (status, when the graph is on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_files: Option<u64>,
+    /// Daemon build, vault-searchd <version>+<short sha> (status only;
+    /// absent from daemons built before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// One request/response with the default 8 second timeouts (search, status).

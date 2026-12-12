@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 description = "Long-lived vault index and loopback embedding client"
 
+build = "build.rs"
+
 [[bin]]
 name = "vault-searchd"
 path = "src/main.rs"

@@ -29,6 +29,7 @@ pub mod net;
 pub mod presence;
 pub mod state;
 pub mod store;
+pub mod sync_status;
 pub mod vault;
 pub mod zenoh_caps;
 

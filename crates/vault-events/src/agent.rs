@@ -28,6 +28,7 @@ use crate::key;
 use crate::net;
 use crate::presence;
 use crate::state::AgentState;
+use crate::sync_status::CatchUpError;
 use crate::vault::{is_synced_path, may_contain_synced, Disk, Inspect, VaultFs};
 
 pub const DEFAULT_MAX_DELETE: usize = 50;
@@ -108,6 +109,8 @@ pub struct AgentCore {
     pub chunk_size: u64,
     /// Called after each successful hub catch-up (Vaultgram note scan).
     pub on_caught_up: Vec<Arc<vault_doorbell::NoteTrigger>>,
+    /// Sync status for caps (AgentSyncStatus).
+    pub status: crate::sync_status::Tracker,
     dirty: bool,
 }
 
@@ -127,6 +130,7 @@ impl AgentCore {
             inline_max: blob::DEFAULT_INLINE_MAX,
             chunk_size: blob::DEFAULT_CHUNK_SIZE,
             on_caught_up: Vec::new(),
+            status: crate::sync_status::Tracker::new(),
             dirty: false,
         }
     }
@@ -838,6 +842,10 @@ pub struct AgentOpts {
     /// Local caps fragments (`--caps-dir`) appended to every caps reply.
     /// `None` reads none.
     pub caps_fragments: Option<crate::caps_fragments::FragmentDir>,
+    /// Add AgentSyncStatus and SoftwareInventory to every caps reply.
+    pub caps_status: bool,
+    /// Loopback Qwen chat proxy probed for the software inventory.
+    pub caps_proxy_url: String,
     /// Start the doorbell workers and the callback bridge from this host's
     /// doorbell config (`VAULT_DOORBELL_*`, `config.env`). The binary sets
     /// `true`. Tests set `false` so the host's config cannot leak into them.
@@ -855,6 +863,8 @@ pub struct Link {
     pub device: String,
     /// Vault root, so blob chunks are served from the file on disk.
     pub vault: PathBuf,
+    /// Sync status: lastPublishAt.
+    pub status: crate::sync_status::Tracker,
 }
 
 impl Link {
@@ -1019,6 +1029,7 @@ async fn publish_all(link: &Link, evs: &[NoteEvent]) {
         let t0 = std::time::Instant::now();
         match net::publish(&link.session, &wire).await {
             Ok(()) => {
+                link.status.published(now_ms());
                 tracing::info!("{}{note}", published_line(ev));
                 if let Some(ack) = origin_ack(ev, t0.elapsed().as_millis() as u64) {
                     publish_ack(&link.session, &link.device, &ev.stamp.sha256, &ack).await;
@@ -1129,6 +1140,7 @@ async fn catch_up_or_schedule(
             (0, None)
         }
         Ok(false) => {
+            core.status.catch_up_failed(CatchUpError::NoHubAnswered);
             let n = failures + 1;
             let wait = catchup_backoff(n, normal);
             let why = if t0.elapsed() < Duration::from_millis(500) {
@@ -1140,6 +1152,7 @@ async fn catch_up_or_schedule(
             (n, Some(wait))
         }
         Err(e) => {
+            core.status.catch_up_failed_noted();
             let n = failures + 1;
             let wait = catchup_backoff(n, normal);
             tracing::warn!("catch-up failed: {e}; retrying in {}s", wait.as_secs());
@@ -1182,14 +1195,32 @@ pub async fn catch_up(
 ) -> Result<bool, net::BoxError> {
     let t0 = std::time::Instant::now();
     let session = &link.session;
-    let Some(index) = net::fetch_index(session, &link.device, timeout).await? else {
+    core.status.catch_up_started();
+    // Reasons for catchUpErrorReason, noted where each error starts.
+    let st = core.status.clone();
+    let unreadable = |e| {
+        st.note_error(CatchUpError::ReplyUnreadable);
+        e
+    };
+    let apply_failed = |e| {
+        st.note_error(CatchUpError::ApplyFailed);
+        e
+    };
+    let Some(index) = net::fetch_index(session, &link.device, timeout)
+        .await
+        .map_err(unreadable)?
+    else {
         return Ok(false);
     };
     let (fetch, republish) = core.plan_catchup(&index.stamps);
     let (mut applied, mut conflicts, mut fetched, mut failed) = (0usize, 0usize, 0usize, 0usize);
-    for p in &fetch {
+    for (done, p) in fetch.iter().enumerate() {
+        core.status.catch_up_progress(done, fetch.len());
         let started = std::time::Instant::now();
-        match fetch_note_retry(session, p, &link.device, timeout, ITEM_RETRIES).await? {
+        match fetch_note_retry(session, p, &link.device, timeout, ITEM_RETRIES)
+            .await
+            .map_err(unreadable)?
+        {
             Some(ev) => {
                 if ev.is_blob_ref() && core.needs_bytes(&ev) {
                     let mut got = None;
@@ -1218,7 +1249,9 @@ pub async fn catch_up(
                                 timeout,
                             )
                             .await;
-                            let a = core.on_incoming_with(&ev, Some(&f.path), &ancestors)?;
+                            let a = core
+                                .on_incoming_with(&ev, Some(&f.path), &ancestors)
+                                .map_err(apply_failed)?;
                             f.discard();
                             if a.changed {
                                 tracing::info!("catch-up: {}", applied_line(&ev));
@@ -1243,7 +1276,9 @@ pub async fn catch_up(
                 }
                 let ancestors =
                     history_ancestors(session, p, &ev.stamp.sha256, &link.device, timeout).await;
-                let a = core.on_incoming_with(&ev, None, &ancestors)?;
+                let a = core
+                    .on_incoming_with(&ev, None, &ancestors)
+                    .map_err(apply_failed)?;
                 if a.changed {
                     tracing::info!("catch-up: {}", applied_line(&ev));
                 }
@@ -1266,7 +1301,11 @@ pub async fn catch_up(
         }
     }
     publish_all(link, &out).await;
-    core.save_if_dirty()?;
+    core.save_if_dirty().inspect_err(|_| {
+        st.note_error(CatchUpError::StateNotSaved);
+    })?;
+    core.status.catch_up_finished(failed, now_ms());
+    core.status.set_counts(&core.state);
     tracing::info!(
         "{} (hub {}, applied {}, conflicts {}, republished {})",
         catchup_summary(index.stamps.len(), fetched, failed, t0.elapsed()),
@@ -1537,6 +1576,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         partial_dir: opts.state_dir.join("partial"),
         device: opts.device.clone(),
         vault: vault.clone(),
+        status: core.status.clone(),
     };
     // Online: `vault/presence/<device>` token + build info.
     let _presence =
@@ -1583,6 +1623,21 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         .unwrap_or_default();
     let has_runtime = !runtime_nodes.is_empty();
     let zenoh = crate::zenoh_caps::for_agent(&opts.device, &opts.listen, &opts.connect);
+    // AgentSyncStatus plus SoftwareInventory on every caps reply.
+    let status_src = (opts.caps_status && crate::caps::device_id_ok(&opts.device)).then(|| {
+        crate::sync_status::StatusSource {
+            device: opts.device.clone(),
+            tracker: core.status.clone(),
+            software: crate::sync_status::SoftwareProbe {
+                llama_url: opts.caps_llama_url.clone(),
+                search_socket: opts.caps_search_socket.clone(),
+                proxy_url: opts.caps_proxy_url.clone(),
+                expect_search_stack: opts.caps.is_some(),
+                timeout: Duration::from_secs(1),
+                started_ms: core.status.started_ms(),
+            },
+        }
+    });
     let _caps = if let Some(identity) = &opts.caps {
         let probe = crate::caps::CapsProbe {
             llama_url: opts.caps_llama_url.clone(),
@@ -1598,6 +1653,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             runtime_nodes,
             zenoh.clone(),
             opts.caps_fragments.clone(),
+            status_src.clone(),
         )
         .await
         {
@@ -1614,6 +1670,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             runtime_nodes,
             zenoh.clone(),
             opts.caps_fragments.clone(),
+            status_src.clone(),
         )
         .await
         {
@@ -1624,7 +1681,14 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             }
         }
     } else {
-        match crate::caps::serve_zenoh(&session, zenoh, opts.caps_fragments.clone()).await {
+        match crate::caps::serve_zenoh(
+            &session,
+            zenoh,
+            opts.caps_fragments.clone(),
+            status_src.clone(),
+        )
+        .await
+        {
             Ok(guard) => Some(guard),
             Err(e) => {
                 tracing::warn!("caps queryable not declared: {e}");
@@ -1732,6 +1796,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     core.seeding = false;
     publish_all(&link, &b.publish).await;
     core.save_if_dirty()?;
+    core.status.set_counts(&core.state);
     tracing::info!("initial scan: published {}", b.publish.len());
 
     let mut pending: BTreeSet<String> = BTreeSet::new();
@@ -1802,6 +1867,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                         match core.on_incoming_with(&ev, None, &ancestors) {
                             Ok(a) => {
                                 if a.changed {
+                                    core.status.applied(now_ms());
                                     tracing::info!("{}", applied_line(&ev));
                                 }
                                 ack_incoming(&link, &ev, &a, t0.elapsed().as_millis() as u64).await;
@@ -1831,6 +1897,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                     match core.on_incoming_with(&ev, Some(&f.path), &ancestors) {
                         Ok(a) => {
                             if a.changed {
+                                core.status.applied(now_ms());
                                 tracing::info!("{}", applied_line(&ev));
                             }
                             ack_incoming(&link, &ev, &a, t0.elapsed().as_millis() as u64).await;
@@ -1985,6 +2052,8 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 break;
             }
         }
+        core.status.set_pending(pending.len());
+        core.status.set_counts(&core.state);
     }
     core.save_if_dirty()?;
     drop(watcher);

@@ -25,6 +25,8 @@ pub struct HubStore {
     stamps: BTreeMap<String, Stamp>,
     inline_max: u64,
     chunk_size: u64,
+    /// When this process last stored an event (lastSyncAt of the hub).
+    last_stored_ms: Option<u64>,
 }
 
 impl HubStore {
@@ -44,6 +46,7 @@ impl HubStore {
             stamps: BTreeMap::new(),
             inline_max,
             chunk_size,
+            last_stored_ms: None,
         };
         for entry in fs::read_dir(&dir)? {
             let p = entry?.path();
@@ -114,6 +117,11 @@ impl HubStore {
         self.stamps.is_empty()
     }
 
+    /// Last time this process stored an event. None since start.
+    pub fn last_stored_ms(&self) -> Option<u64> {
+        self.last_stored_ms
+    }
+
     pub fn live_count(&self) -> usize {
         self.stamps.values().filter(|s| !s.deleted).count()
     }
@@ -146,6 +154,7 @@ impl HubStore {
         if let Some(old) = old {
             self.drop_unused_blob(&old.sha256);
         }
+        self.last_stored_ms = Some(crate::event::now_ms());
         Ok(true)
     }
 

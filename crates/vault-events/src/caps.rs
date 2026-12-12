@@ -552,6 +552,7 @@ pub async fn serve(
     runtime: Vec<Value>,
     zenoh: crate::zenoh_caps::ZenohStatic,
     fragments: Option<FragmentDir>,
+    status: Option<crate::sync_status::StatusSource>,
 ) -> Result<CapsGuard, BoxError> {
     let key = caps_key(&identity.device);
     let queryable = session.declare_queryable(&key).complete(true).await?;
@@ -568,6 +569,7 @@ pub async fn serve(
                 .unwrap_or_default();
             let mut doc = vault_caps_document(&identity, &live);
             append_runtime_nodes(&mut doc, &runtime);
+            crate::sync_status::append_agent_nodes(&mut doc, status.as_ref()).await;
             append_fragments(&mut doc, fragments.as_ref()).await;
             let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
             crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
@@ -621,6 +623,7 @@ pub async fn serve_runtime(
     nodes: Vec<Value>,
     zenoh: crate::zenoh_caps::ZenohStatic,
     fragments: Option<FragmentDir>,
+    status: Option<crate::sync_status::StatusSource>,
 ) -> Result<CapsGuard, BoxError> {
     if nodes.is_empty() {
         return Err("no WorkerRuntime nodes to serve".into());
@@ -634,6 +637,7 @@ pub async fn serve_runtime(
     let task = tokio::spawn(async move {
         while let Ok(query) = queryable.recv_async().await {
             let mut doc = vault_doorbell::runtime_document(&nodes);
+            crate::sync_status::append_agent_nodes(&mut doc, status.as_ref()).await;
             append_fragments(&mut doc, fragments.as_ref()).await;
             let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
             crate::zenoh_caps::append_session(&mut doc, &zenoh, &linked);
@@ -655,9 +659,10 @@ pub async fn serve_zenoh(
     session: &Session,
     zenoh: crate::zenoh_caps::ZenohStatic,
     fragments: Option<FragmentDir>,
+    status: Option<crate::sync_status::StatusSource>,
 ) -> Result<CapsGuard, BoxError> {
     let publish_session = crate::zenoh_caps::publishable(&zenoh);
-    if !publish_session && fragments.is_none() {
+    if !publish_session && fragments.is_none() && status.is_none() {
         return Err("zenoh session not advertised".into());
     }
     let key = caps_key(&zenoh.device);
@@ -672,6 +677,7 @@ pub async fn serve_zenoh(
                 "schemaVersion": SCHEMA_VERSION,
                 "@graph": [],
             });
+            crate::sync_status::append_agent_nodes(&mut doc, status.as_ref()).await;
             append_fragments(&mut doc, task_fragments.as_ref()).await;
             if publish_session {
                 let linked = crate::zenoh_caps::linked_router_ids(&live_session).await;
@@ -703,7 +709,7 @@ impl Drop for CapsGuard {
     }
 }
 
-fn device_id_ok(device: &str) -> bool {
+pub(crate) fn device_id_ok(device: &str) -> bool {
     let mut parts = device.split('-');
     match parts.next() {
         Some(first) if part_ok(first) => parts.all(part_ok),
@@ -728,16 +734,16 @@ fn endpoint_ok(url: &str) -> bool {
     )
 }
 
-fn join_url(base: &str, path: &str) -> String {
+pub(crate) fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
-struct HttpReply {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpReply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
-fn http_get(url: &str, timeout: Duration) -> Result<HttpReply, String> {
+pub(crate) fn http_get(url: &str, timeout: Duration) -> Result<HttpReply, String> {
     let target = parse_loopback(url)?;
     let mut stream = TcpStream::connect_timeout(&target.addr, timeout)
         .map_err(|err| format!("connect {}: {err}", target.addr))?;
@@ -1302,6 +1308,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                         connect: vec![listen.clone()],
                     },
                     None,
+                    None,
                 )
                 .await
                 .unwrap(),
@@ -1413,6 +1420,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
             Vec::new(),
             zenoh_static("towerx"),
             Some(fragments.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -1431,6 +1439,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
                 "nitro5",
                 Duration::from_secs(180),
             )),
+            None,
         )
         .await
         .unwrap();

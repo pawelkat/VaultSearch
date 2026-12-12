@@ -15,6 +15,9 @@ fn opt<T: ToString>(v: Option<T>) -> String {
 pub fn render(socket: &Path, r: &IpcResponse) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "socket:   {}", socket.display());
+    if let Some(b) = &r.build {
+        let _ = writeln!(s, "build:    {b}");
+    }
     if let Some(v) = &r.vault {
         let _ = writeln!(s, "vault:    {v}");
     }
@@ -230,5 +233,16 @@ mod tests {
             ..old
         };
         assert!(render(Path::new("/s"), &off).contains("sync:     off"));
+    }
+
+    #[test]
+    fn renders_the_daemon_build() {
+        let r = IpcResponse {
+            ok: true,
+            build: Some(crate::build_string()),
+            ..Default::default()
+        };
+        let text = render(Path::new("/tmp/s.sock"), &r);
+        assert!(text.contains("build:    vault-searchd 0.1.0+"), "{text}");
     }
 }
