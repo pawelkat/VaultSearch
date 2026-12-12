@@ -26,6 +26,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#configuredContext",
       "@type": "xsd:positiveInteger"
     },
+    "connectEndpoints": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#connectEndpoint",
+      "@container": "@set"
+    },
     "diagMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#diagMode"
     },
@@ -60,6 +64,14 @@
     "launchCommand": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#launchCommand"
     },
+    "linkedRouters": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#linkedRouter",
+      "@container": "@set"
+    },
+    "listenEndpoints": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#listenEndpoint",
+      "@container": "@set"
+    },
     "maxTokensSuggest": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
       "@type": "xsd:positiveInteger"
@@ -73,6 +85,10 @@
     "nCtx": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#nCtx",
       "@type": "xsd:positiveInteger"
+    },
+    "observedAt": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#observedAt",
+      "@type": "xsd:dateTime"
     },
     "ontologyVersion": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ontologyVersion"
@@ -91,6 +107,10 @@
       "@type": "@vocab",
       "@container": "@set"
     },
+    "publishedOn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#publishedOn",
+      "@type": "@id"
+    },
     "quantization": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#quantization"
     },
@@ -101,6 +121,11 @@
     "requiresService": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#requiresService",
       "@type": "@vocab",
+      "@container": "@set"
+    },
+    "runsRelease": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#runsRelease",
+      "@type": "@id",
       "@container": "@set"
     },
     "runtimeOf": {
@@ -115,6 +140,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#servesModel",
       "@type": "@id"
     },
+    "snapshotOf": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#snapshotOf",
+      "@type": "@id"
+    },
     "transport": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#transport",
       "@type": "@vocab"
@@ -124,6 +153,9 @@
     },
     "workerId": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#workerId"
+    },
+    "zenohRole": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#zenohRole"
     },
     "schemaVersion": null,
     "@graph": null,

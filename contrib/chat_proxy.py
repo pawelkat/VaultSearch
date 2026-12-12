@@ -191,6 +191,18 @@ def search_socket() -> str:
     return f"/tmp/vault-search-{os.getuid()}.sock"
 
 
+def tool_rounds() -> int:
+    """Tool turns for one question. Nitro stays at 8. TowerX sets VAULT_CHAT_ROUNDS."""
+    raw = os.environ.get("VAULT_CHAT_ROUNDS")
+    if raw is None or not raw.strip():
+        return 8
+    try:
+        value = int(raw)
+    except ValueError:
+        return 8
+    return value if value >= 1 else 8
+
+
 def search_k_bounds() -> tuple[int, int]:
     """Nitro5 is 4 and 4. TowerX sets VAULT_SEARCH_K_DEFAULT and VAULT_SEARCH_K_MAX."""
 
@@ -255,6 +267,68 @@ def daily_note_text(query: str) -> str:
 
 _tools_cache: list | None = None
 
+# llama-server promotes a call only when the model emits the special
+# <tool_call> token and a newline after every tag. Spelled-out tags, including
+# the one-line form, stay in message content. Parse them here so they are run
+# and never forwarded.
+_TOOL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_TOOL_OPEN = re.compile(r"<tool_call>\s*(.*)\Z", re.DOTALL)
+_FUNCTION_BLOCK = re.compile(
+    r"<function=([A-Za-z0-9_\-]+)>\s*(.*?)\s*</function>",
+    re.DOTALL,
+)
+_PARAM_BLOCK = re.compile(
+    r"<parameter=([A-Za-z0-9_\-]+)>\s*(.*?)\s*</parameter>",
+    re.DOTALL,
+)
+
+
+def _coerce_param(raw: str):
+    text = raw.strip()
+    if text == "":
+        return ""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _calls_from_xml(block: str, calls: list) -> None:
+    for fn in _FUNCTION_BLOCK.finditer(block):
+        args = {}
+        for param in _PARAM_BLOCK.finditer(fn.group(2)):
+            args[param.group(1)] = _coerce_param(param.group(2))
+        if not args and not fn.group(1):
+            continue
+        calls.append(
+            {
+                "id": f"call-xml-{len(calls) + 1}",
+                "type": "function",
+                "function": {
+                    "name": fn.group(1),
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+
+
+def take_qwen_tool_calls(content: str) -> tuple[str, list]:
+    """Split Qwen tool-call XML out of content. Returns cleaned text and calls."""
+    if "<tool_call>" not in content:
+        return content, []
+    calls: list = []
+
+    def repl(match: re.Match[str]) -> str:
+        _calls_from_xml(match.group(1), calls)
+        return ""
+
+    cleaned = _TOOL_BLOCK.sub(repl, content)
+    trailing = _TOOL_OPEN.search(cleaned)
+    if trailing and "<function=" in trailing.group(1):
+        _calls_from_xml(trailing.group(1), calls)
+        cleaned = cleaned[: trailing.start()]
+    return cleaned.strip(), calls
+
 
 def tool_definitions() -> list:
     global _tools_cache
@@ -282,8 +356,22 @@ def tool_definitions() -> list:
     return _tools_cache
 
 
-def complete_with_tools(payload: dict, post, search, rounds: int = 3) -> dict:
-    """Run vault_search when the model asks, then continue until a final answer."""
+def _finish_answer(message: dict, used_paths: list[str]) -> None:
+    content = message.get("content")
+    if not isinstance(content, str):
+        return
+    cleaned, _ = take_qwen_tool_calls(content)
+    message["content"] = apply_hit_links(cleaned, used_paths)
+    if message.get("tool_calls"):
+        message.pop("tool_calls", None)
+
+
+def complete_with_tools(payload: dict, post, search, rounds: int = 8) -> dict:
+    """Run vault_search when the model asks, then continue until a final answer.
+
+    `rounds` is how many times the model may call a tool. One more completion
+    follows the last tool result, so using the whole budget still returns prose.
+    """
     messages = list(payload.get("messages") or [])
     result: dict = {}
     used_paths: list[str] = []
@@ -293,10 +381,20 @@ def complete_with_tools(payload: dict, post, search, rounds: int = 3) -> dict:
         body["stream"] = False
         result = post(body)
         message = result["choices"][0]["message"]
-        calls = message.get("tool_calls") or []
+        content = message.get("content")
+        xml_calls: list = []
+        if isinstance(content, str):
+            cleaned, xml_calls = take_qwen_tool_calls(content)
+            if cleaned != content:
+                message["content"] = cleaned
+        calls = list(message.get("tool_calls") or [])
+        # Structured tool_calls already ran through llama-server. XML is only
+        # the fallback for tags that stayed in the text.
+        if not calls and xml_calls:
+            calls = xml_calls
+            message["tool_calls"] = calls
         if not calls:
-            if isinstance(message.get("content"), str):
-                message["content"] = apply_hit_links(message["content"], used_paths)
+            _finish_answer(message, used_paths)
             return result
         messages.append(message)
         for call in calls:
@@ -325,6 +423,17 @@ def complete_with_tools(payload: dict, post, search, rounds: int = 3) -> dict:
                     "content": text,
                 }
             )
+    body = dict(payload)
+    body["messages"] = messages
+    body["stream"] = False
+    result = post(body)
+    message = result["choices"][0]["message"]
+    content = message.get("content")
+    if isinstance(content, str):
+        cleaned, _ = take_qwen_tool_calls(content)
+        if cleaned != content:
+            message["content"] = cleaned
+    _finish_answer(message, used_paths)
     return result
 
 
@@ -350,6 +459,9 @@ def post_chat(payload: dict) -> dict:
 
 def as_sse(result: dict) -> bytes:
     message = result["choices"][0]["message"]
+    content = message.get("content") or ""
+    if isinstance(content, str) and "<tool_call>" in content:
+        content, _ = take_qwen_tool_calls(content)
     chunks = [
         {
             "choices": [
@@ -357,7 +469,7 @@ def as_sse(result: dict) -> bytes:
                     "index": 0,
                     "delta": {
                         "role": "assistant",
-                        "content": message.get("content") or "",
+                        "content": content,
                     },
                     "finish_reason": None,
                 }
@@ -656,7 +768,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload["tools"] = tools
                 payload.setdefault("tool_choice", "auto")
         try:
-            result = complete_with_tools(payload, post_chat, run_vault_search)
+            result = complete_with_tools(
+                payload, post_chat, run_vault_search, rounds=tool_rounds()
+            )
         except (OSError, json.JSONDecodeError, KeyError, IndexError) as exc:
             self.send_error(502, f"chat failed: {exc}")
             return
@@ -831,6 +945,133 @@ def self_test() -> None:
     assert "Daily/2026-10-30.md" in finished["choices"][0]["message"]["content"]
     assert "/vault/Daily/2026-10-30.md" in finished["choices"][0]["message"]["content"]
 
+    one_line = (
+        "Q: what is Wipro<tool_call> <function=vault_search> "
+        "<parameter=query> Wipro Limited Geneva employer </parameter> "
+        "<parameter=k> 10 </parameter> </function> </tool_call>"
+    )
+    newline = (
+        "<tool_call>\n<function=vault_search>\n<parameter=query>\n"
+        "Wipro\n</parameter>\n<parameter=k>\n10\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    for raw_xml in (one_line, newline):
+        plain, found = take_qwen_tool_calls(raw_xml)
+        assert "<tool_call>" not in plain
+        assert len(found) == 1
+        args = json.loads(found[0]["function"]["arguments"])
+        assert found[0]["function"]["name"] == "vault_search"
+        assert "Wipro" in args["query"]
+        assert args["k"] == 10
+    partial = "answer <tool_call> <function=vault_search> <parameter=query> Wipro"
+    partial_text, partial_calls = take_qwen_tool_calls(partial)
+    assert partial_text == "answer"
+    assert partial_calls == []
+
+    def fake_post_xml(body: dict) -> dict:
+        queries = [m for m in body["messages"] if m.get("role") == "tool"]
+        if not queries:
+            return {
+                "choices": [
+                    {"message": {"role": "assistant", "content": one_line}}
+                ]
+            }
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "Wipro is an employer. See Notes/Wipro.md.",
+                    }
+                }
+            ]
+        }
+
+    xml_seen = []
+
+    def fake_search_xml(query: str, k: int) -> str:
+        xml_seen.append((query, int(k)))
+        return "path: Notes/Wipro.md\nscore: 0.800\nGeneva employer\n"
+
+    xml_done = complete_with_tools(
+        {"messages": [{"role": "user", "content": "what is Wipro"}]},
+        fake_post_xml,
+        fake_search_xml,
+    )
+    xml_answer = xml_done["choices"][0]["message"]["content"]
+    assert xml_seen == [("Wipro Limited Geneva employer", 10)]
+    assert "<tool_call>" not in xml_answer
+    assert "Wipro is an employer." in xml_answer
+
+    tool_turns = []
+
+    def keep_searching(body: dict) -> dict:
+        n = sum(1 for m in body["messages"] if m.get("role") == "tool")
+        tool_turns.append(n)
+        if n < 5:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "<tool_call><function=vault_search>"
+                                f"<parameter=query>q{n}</parameter>"
+                                "<parameter=k>2</parameter></function></tool_call>"
+                            ),
+                        }
+                    }
+                ]
+            }
+        return {
+            "choices": [
+                {"message": {"role": "assistant", "content": "Answer after five searches."}}
+            ]
+        }
+
+    longer = complete_with_tools(
+        {"messages": [{"role": "user", "content": "keep going"}]},
+        keep_searching,
+        lambda query, k: f"path: Notes/{query}.md\nhit\n",
+    )
+    assert tool_turns == [0, 1, 2, 3, 4, 5]
+    assert longer["choices"][0]["message"]["content"].startswith("Answer after five searches.")
+    assert "<tool_call>" not in longer["choices"][0]["message"]["content"]
+
+    spent = []
+
+    def always_call(body: dict) -> dict:
+        spent.append(1)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "<tool_call><function=vault_search>"
+                            "<parameter=query>again</parameter>"
+                            "<parameter=k>1</parameter></function></tool_call>"
+                        ),
+                    }
+                }
+            ]
+        }
+
+    exhausted = complete_with_tools(
+        {"messages": [{"role": "user", "content": "loop"}]},
+        always_call,
+        lambda query, k: "path: Notes/again.md\nhit\n",
+        rounds=2,
+    )
+    assert len(spent) == 3
+    assert "<tool_call>" not in exhausted["choices"][0]["message"]["content"]
+    assert "tool_calls" not in exhausted["choices"][0]["message"]
+    streamed = as_sse(
+        {"choices": [{"message": {"role": "assistant", "content": one_line}}]}
+    ).decode()
+    assert "<tool_call>" not in streamed
+    assert "Q: what is Wipro" in streamed
+
     def fake_post_bad_link(body: dict) -> dict:
         queries = [m for m in body["messages"] if m.get("role") == "tool"]
         if not queries:
@@ -949,6 +1190,17 @@ def self_test() -> None:
     )
     assert health_verdict(503, True)[1]["status"] == "loading"
     assert health_verdict(None, True)[0] == 502
+    previous = os.environ.get("VAULT_CHAT_ROUNDS")
+    os.environ.pop("VAULT_CHAT_ROUNDS", None)
+    assert tool_rounds() == 8
+    os.environ["VAULT_CHAT_ROUNDS"] = "50"
+    assert tool_rounds() == 50
+    os.environ["VAULT_CHAT_ROUNDS"] = "nope"
+    assert tool_rounds() == 8
+    if previous is None:
+        os.environ.pop("VAULT_CHAT_ROUNDS", None)
+    else:
+        os.environ["VAULT_CHAT_ROUNDS"] = previous
     print("self-test ok")
 
 

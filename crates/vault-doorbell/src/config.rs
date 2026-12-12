@@ -706,7 +706,7 @@ fn bash_rule_rejected(inner: &str) -> bool {
 
 /// Used when `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` is unset. An explicit
 /// value replaces this list completely. An explicit empty value means nobody.
-const DEFAULT_GROK_TRUSTED: &[&str] = &["koder", "grok-bot", "ontek", "embruster"];
+const DEFAULT_GROK_TRUSTED: &[&str] = &["koder", "grok-bot", "ontek", "embruster", "coordek"];
 
 fn parse_trusted(text: Option<&str>) -> Result<Vec<String>, String> {
     let Some(text) = text else {
@@ -913,6 +913,7 @@ mod tests {
                 "grok-bot".to_string(),
                 "ontek".to_string(),
                 "embruster".to_string(),
+                "coordek".to_string(),
             ]
         );
         assert!(grok.allow_dirs.is_empty());
@@ -946,6 +947,7 @@ mod tests {
                 "grok-bot".to_string(),
                 "ontek".to_string(),
                 "embruster".to_string(),
+                "coordek".to_string(),
             ]
         );
         assert!(grok.allow_rules.is_empty());

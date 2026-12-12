@@ -150,6 +150,7 @@ fn start_agent_opts(
         device: device.into(),
         state_dir: state.to_path_buf(),
         connect: vec![format!("tcp/127.0.0.1:{port}")],
+        listen: vec![],
         max_bytes,
         max_delete: 50,
         min_files: 0,

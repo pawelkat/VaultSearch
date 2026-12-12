@@ -273,7 +273,8 @@ vault-events agent --vault ~/Obsidian/Vault --device box \
 ```
 
 Start-up: open a Zenoh client session (retries every 10 s while the router is
-unreachable), subscribe, start the `notify` watcher, wait up to
+unreachable). `--listen` (repeatable) opens a router instead and still dials
+`--connect`. Then subscribe, start the `notify` watcher, wait up to
 `--hub-wait-secs` (30) for the hub's liveliness token on `vault/hub/presence`
 (history is on, so a token already present is seen at once), then **catch up**
 (fetch the hub index; fetch and apply every note the hub has newer, tombstones
@@ -350,7 +351,10 @@ Zenoh session.
   follow-up). `RUST_LOG` is removed from grok's environment: at `info` grok
   logs whole requests to stderr. stdout and stderr are read concurrently to
   their end; only a bounded stderr tail is kept. grok runs with
-  `--output-format stream-json`: its `result` line says the run finished.
+  `--output-format stream-json`. Workers run a grok that accepts that
+  value. The `result` line says the run finished. A non-zero exit logs a
+  bounded stderr tail locally; the callback reason stays
+  `grok exited with an error`.
   If grok has not exited `VAULT_DOORBELL_GROK_FINISH_GRACE_SECS` (default
   20) after that line, the run is finished with that answer and the
   process group is killed. `VAULT_DOORBELL_GROK_OUTPUT=plain` goes back to
@@ -362,7 +366,7 @@ Zenoh session.
   `--always-approve` or `bypassPermissions`. `--max-turns` is 1 and
   `--permission-mode` is `dontAsk` (never `default`, which asks) unless the request has `approved: true`
   and `from` is in `VAULT_DOORBELL_GROK_TRUSTED_SENDERS` (default
-  `koder,grok-bot,ontek,embruster`).
+  `koder,grok-bot,ontek,embruster,coordek`).
   An approved trusted run uses `--permission-mode dontAsk` and allow rules
   `Bash(git*)`, `Bash(cargo*)`, and `systemctl --user` on
   `vault-events-agent`. `VAULT_DOORBELL_GROK_ALLOW_DIRS` adds `Edit` and

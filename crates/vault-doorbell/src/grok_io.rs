@@ -9,9 +9,8 @@
 //!
 //! stdout in `--output-format stream-json` is NDJSON. [`StreamOut`] follows
 //! it: the whole assistant text, and the `result` line grok writes as the
-//! last line of a run that finished. Anything that is not a JSON object
-//! is kept as plain text, so a plain-output child (or a test double)
-//! still works.
+//! last line of a run that finished. Anything that is not a JSON object is
+//! kept as plain text, so a plain-output child (or a test double) still works.
 
 use serde_json::Value;
 
@@ -113,7 +112,7 @@ impl StreamOut {
         }
     }
 
-    /// Returns `true` when this chunk completed the `result` line.
+    /// Returns `true` when this chunk completed the finishing `result` line.
     pub fn feed(&mut self, chunk: &[u8]) -> bool {
         if !self.stream_json {
             self.keep_other(&String::from_utf8_lossy(chunk));
@@ -172,14 +171,7 @@ impl StreamOut {
                         }
                     }
                 }
-                if !msg.is_empty() {
-                    if self.kept + msg.len() > OUT_CAP {
-                        self.too_large = true;
-                    } else {
-                        self.kept += msg.len();
-                        self.assistant.push(msg);
-                    }
-                }
+                self.push_assistant(&msg);
             }
             Some("result") => {
                 let success = obj.get("subtype").and_then(Value::as_str) == Some("success")
@@ -191,14 +183,26 @@ impl StreamOut {
                     .to_string();
                 self.result = Some(StreamResult { success, text });
             }
-            // system, user, thinking, tool_call, retry: not part of the answer.
+            // system, user, thinking, tool_call, usage, available_commands: not the answer.
             Some(_) => {}
             None => self.keep_other(&format!("{trimmed}\n")),
         }
     }
 
-    /// The answer so far: the `result` text when grok wrote one,
-    /// otherwise the assistant messages, otherwise plain text.
+    fn push_assistant(&mut self, msg: &str) {
+        if msg.is_empty() {
+            return;
+        }
+        if self.kept + msg.len() > OUT_CAP {
+            self.too_large = true;
+            return;
+        }
+        self.kept += msg.len();
+        self.assistant.push(msg.to_string());
+    }
+
+    /// The answer so far: a successful non-empty `result` text when grok
+    /// wrote one, otherwise the assistant or `text` lines, otherwise plain text.
     pub fn text(&self) -> String {
         if let Some(r) = &self.result {
             if r.success && !r.text.trim().is_empty() {

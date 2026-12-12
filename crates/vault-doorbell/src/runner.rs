@@ -53,9 +53,9 @@ pub struct TurnContext<'a> {
 /// How a grok child's output is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrokExec {
-    /// `--output-format stream-json` (default). Its `result` line is a
-    /// reliable "this run finished" signal. `false` is `plain`, which has
-    /// no early finish.
+    /// Read NDJSON (`stream-json`). The `result` line is the "this run
+    /// finished" signal. `false` is `plain`, which has no early finish.
+    /// Every worker is expected to run a grok that accepts `stream-json`.
     pub stream_json: bool,
     /// After the `result` line, how long grok may take to exit on its
     /// own before the run is finished and its process group is killed.
@@ -486,7 +486,8 @@ fn new_session_id() -> Result<String, RunError> {
 }
 
 /// Argv after the grok binary. The prompt file path is included. The
-/// prompt body is not.
+/// prompt body is not. Stream output is always `stream-json`. `plain` is
+/// the only other format, and only when the host set that output mode.
 #[allow(clippy::too_many_arguments)]
 fn grok_argv(
     workdir: &Path,
@@ -498,11 +499,12 @@ fn grok_argv(
     resume: bool,
     stream_json: bool,
 ) -> Vec<String> {
+    let output_format = if stream_json { "stream-json" } else { "plain" };
     let mut args = vec![
         "--cwd".into(),
         workdir.display().to_string(),
         "--output-format".into(),
-        if stream_json { "stream-json" } else { "plain" }.into(),
+        output_format.into(),
         "--no-alt-screen".into(),
         "--permission-mode".into(),
         match (scoped, allow.permission) {
@@ -778,6 +780,16 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
             grok_session,
         };
     }
+    if !success {
+        let tail = stderr_log_tail(stderr);
+        if !tail.is_empty() {
+            tracing::warn!(
+                session = session_id,
+                stderr_tail = %tail,
+                "grok exited with an error"
+            );
+        }
+    }
     let result = if success && !text.is_empty() {
         Ok(text)
     } else if !text.is_empty() {
@@ -815,14 +827,9 @@ pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 fn detach_from_terminal(_command: &mut tokio::process::Command) {}
 
-/// A deadline hit. The log keeps grok's stderr tail (local only). The
-/// callback gets the reason `timeout`, plus whatever answer text grok had.
-fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
-    let (tail, total) = {
-        let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
-        (t.tail_text(), t.total)
-    };
-    let tail: String = tail
+/// Last 400 characters of stderr, for a local log line. Not a callback reason.
+fn stderr_log_tail(stderr: &str) -> String {
+    stderr
         .trim()
         .chars()
         .rev()
@@ -830,7 +837,17 @@ fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id:
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .collect();
+        .collect()
+}
+
+/// A deadline hit. The log keeps grok's stderr tail (local only). The
+/// callback gets the reason `timeout`, plus whatever answer text grok had.
+fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
+    let (tail, total) = {
+        let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
+        (t.tail_text(), t.total)
+    };
+    let tail = stderr_log_tail(&tail);
     tracing::warn!(
         session = session_id,
         stdout_bytes = text.len(),

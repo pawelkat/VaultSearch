@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,7 +9,9 @@ use tracing_subscriber::EnvFilter;
 
 use std::io::Read;
 
-use vault_events::{ack, agent, blob, caps, claims, event, hub, key, net, presence, vault};
+use vault_events::{
+    ack, agent, blob, caps, claims, event, hub, key, net, presence, vault, zenoh_caps,
+};
 
 #[derive(Parser)]
 #[command(
@@ -95,6 +98,10 @@ enum Cmd {
         /// Hub endpoint(s).
         #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
         connect: Vec<String>,
+        /// Listen endpoint(s). Empty (the default) keeps client mode.
+        /// Repeat to open a router that still dials `--connect`.
+        #[arg(long)]
+        listen: Vec<String>,
         #[arg(long, default_value_t = vault::DEFAULT_MAX_BYTES)]
         max_bytes: u64,
         #[arg(long, default_value_t = agent::DEFAULT_MAX_DELETE)]
@@ -418,6 +425,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             device,
             state_dir,
             connect,
+            listen,
             max_bytes,
             max_delete,
             min_files,
@@ -461,6 +469,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 device: device_id.clone(),
                 state_dir: state_dir.unwrap_or_else(|| default_share().join("agent")),
                 connect,
+                listen,
                 max_bytes,
                 max_delete,
                 min_files,
@@ -752,11 +761,18 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let t = Duration::from_secs(5);
             let reply = presence::fetch_hub_presence(&s, &device, t).await;
-            let lines = match reply {
+            let (lines, online) = match reply {
                 Some(r) => {
                     let mut out = vec![format!("hub {} ({})", r.hub, r.hub_build)];
                     out.extend(peer_lines(&r.peers, r.now_ms));
-                    out
+                    let mut online: BTreeSet<String> = r
+                        .peers
+                        .iter()
+                        .filter(|p| p.online)
+                        .map(|p| p.device.clone())
+                        .collect();
+                    online.insert(r.hub.clone());
+                    (out, online)
                 }
                 None => {
                     // Older hub: ask the tokens and each device directly.
@@ -776,12 +792,17 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                         });
                     }
                     out.extend(peer_lines(&peers, now));
-                    out
+                    let online = peers.into_iter().map(|p| p.device).collect();
+                    (out, online)
                 }
             };
+            let mismatches = zenoh_caps::mismatch_lines(&zenoh_caps::fetch_ads(&s).await, &online);
             s.close().await?;
             for l in lines {
                 println!("{l}");
+            }
+            for line in mismatches {
+                println!("{line}");
             }
             Ok(())
         }
@@ -789,10 +810,21 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             let s = zenoh::open(net::client_config(&connect)?).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
             let rows = vault_doorbell::list_workers(&s, &device, Duration::from_secs(5)).await?;
+            let mut online = BTreeSet::new();
+            for row in &rows {
+                if let Some(id) = row
+                    .snapshot
+                    .as_ref()
+                    .and_then(|doc| doc.pointer("/hostedOn/deviceId"))
+                    .and_then(|v| v.as_str())
+                {
+                    online.insert(id.to_string());
+                }
+            }
+            let mismatches = zenoh_caps::mismatch_lines(&zenoh_caps::fetch_ads(&s).await, &online);
             s.close().await?;
             if rows.is_empty() {
                 println!("(no doorbell workers)");
-                return Ok(());
             }
             for row in rows {
                 match &row.snapshot {
@@ -811,6 +843,9 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 if let Some(doc) = &row.snapshot {
                     println!("{}", serde_json::to_string_pretty(doc)?);
                 }
+            }
+            for line in mismatches {
+                println!("{line}");
             }
             Ok(())
         }
