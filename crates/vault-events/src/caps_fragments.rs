@@ -3,9 +3,9 @@
 //!
 //! vault-events is the only process that answers `vault/caps/<device>`.
 //! Another program on the same device that wants to be advertised (the
-//! Strands coding agent, `strands-agent caps --write`) drops a caps v2
+//! Strands coding agent, `strands-agent caps --write`) drops a caps v3
 //! fragment there instead of declaring its own queryable. A fragment is a
-//! complete caps v2 document (`@context`, `schemaVersion: 2`, `@graph`); its
+//! complete caps v3 document (`@context`, `schemaVersion: 3`, `@graph`); its
 //! nodes are appended to every caps reply, after the built-in nodes and
 //! before the `ZenohSession` node.
 //!
@@ -14,8 +14,8 @@
 //! - Only `*.json` files, not starting with `.` (writers rename a dot temp
 //!   file into place), at most [`MAX_FILE_BYTES`], at most [`MAX_FILES`],
 //!   read in file-name order on every query.
-//! - A file must parse, have `schemaVersion` 2 and a non-empty `@graph`, and
-//!   pass `vault_doorbell::validate_caps` (the bundled caps v2 schema).
+//! - A file must parse, have `schemaVersion` 3 and a non-empty `@graph`, and
+//!   pass `vault_doorbell::validate_caps` (the bundled caps v3 schema).
 //! - Every node must have an allowed `@type` ([`ALLOWED_TYPES`]) and belong to
 //!   this device: `hostedOn` is this device, or `publishedOn` is.
 //! - One bad node rejects the whole file. A rejected file is skipped, and
@@ -44,9 +44,9 @@ pub const DEFAULT_LIVE_SECS: u64 = 180;
 /// Node types a fragment may contribute. Not `ZenohSession` (vault-events'
 /// own) and not `Device`.
 pub const ALLOWED_TYPES: &[&str] = &[
-    "LlmChatProvider",
-    "EmbeddingIndexProvider",
-    "CodingAgentProvider",
+    "ChatProvider",
+    "SearchIndex",
+    "CodingAgent",
     "ChatModel",
     "WorkerRuntime",
     "WorkerSnapshot",
@@ -203,7 +203,7 @@ fn read_fragment(
         Some(g) if !g.is_empty() => {}
         _ => return Err("@graph is missing or empty".into()),
     }
-    vault_doorbell::validate_caps(&doc).map_err(|e| format!("not caps v2: {e}"))?;
+    vault_doorbell::validate_caps(&doc).map_err(|e| format!("not caps v3: {e}"))?;
     let device_iri = format!("{ID_BASE}{device}");
     for node in doc["@graph"].as_array().into_iter().flatten() {
         check_node(node, device, &device_iri)?;
@@ -294,11 +294,11 @@ fn test_id(local: &str) -> String {
 pub(crate) fn sample_coding_agent_fragment(device: &str, ready: bool) -> Value {
     json!({
         "@context": CONTEXT_URL,
-        "schemaVersion": 2,
+        "schemaVersion": SCHEMA_VERSION,
         "@graph": [
             {
-                "@id": test_id(&format!("{device}-coding-agent")),
-                "@type": "CodingAgentProvider",
+                "@id": test_id(&format!("agent-{device}-coding-agent")),
+                "@type": "CodingAgent",
                 "label": format!("{device} coding agent"),
                 "comment": "Strands coding agent. Phase 2: caps only.",
                 "hostedOn": {"@id": test_id(device), "@type": "Device", "deviceId": device},
@@ -307,7 +307,7 @@ pub(crate) fn sample_coding_agent_fragment(device: &str, ready: bool) -> Value {
                 "scope": "Tailnet",
                 "accessMode": "ReadWrite",
                 "requiresService": ["LlamaServer"],
-                "usesChatProvider": test_id(&format!("{device}-qwen")),
+                "usesChatProvider": test_id(&format!("agent-{device}-qwen")),
                 "handledByWorker": test_id(&format!("worker-{device}-coding-agent")),
                 "providesToolKind": ["ToolFileRead", "ToolFileWrite", "ToolShell", "ToolMcp"],
                 "approvalMode": "ApprovalNone",
@@ -410,7 +410,7 @@ mod tests {
             .collect();
         let agent = types
             .iter()
-            .position(|t| *t == "CodingAgentProvider")
+            .position(|t| *t == "CodingAgent")
             .unwrap();
         let session = types.iter().position(|t| *t == "ZenohSession").unwrap();
         assert!(
@@ -446,7 +446,7 @@ mod tests {
         write(
             d,
             "e-nograph.json",
-            &json!({"@context": CONTEXT_URL, "schemaVersion": 2, "@graph": []}),
+            &json!({"@context": CONTEXT_URL, "schemaVersion": SCHEMA_VERSION, "@graph": []}),
         );
         let mut bad = coding_agent(DEV, true);
         bad["@graph"][0]["approvalMode"] = json!("ApprovalMaybe");
@@ -474,6 +474,11 @@ mod tests {
         let mut half = coding_agent(DEV, true);
         half["@graph"][1]["publishedOn"] = json!(id("nitro5"));
         write(d, "o-mixed.json", &half);
+        // A fragment from a strands-agent build before caps v3 (schemaVersion 2, old type name).
+        let mut v2 = coding_agent(DEV, true);
+        v2["schemaVersion"] = json!(2);
+        v2["@graph"][0]["@type"] = json!("CodingAgentProvider");
+        write(d, "p-v2.json", &v2);
 
         let l = load_dir(d, DEV, live(), SystemTime::now());
         assert_eq!(l.files, ["b-good.json"]);
@@ -493,13 +498,15 @@ mod tests {
                 "j-extra-top.json",
                 "k-big.json",
                 "l-dir.json",
-                "o-mixed.json"
+                "o-mixed.json",
+                "p-v2.json"
             ]
         );
         let why = |n: &str| l.rejected.iter().find(|(f, _)| f == n).unwrap().1.clone();
         assert!(why("h-other-device.json").contains("this device"));
         assert!(why("i-session.json").contains("not accepted"));
         assert!(why("k-big.json").contains("larger"));
+        assert!(why("p-v2.json").contains("schemaVersion is not 3"));
     }
 
     #[test]
@@ -513,7 +520,7 @@ mod tests {
         assert!(l.nodes[0].get("ready").is_none());
         assert_eq!(l.nodes[0]["approvalMode"], "ApprovalNone");
         assert_eq!(l.nodes[1]["observedAt"], "2026-12-10T16:30:00Z");
-        let doc = json!({"@context": CONTEXT_URL, "schemaVersion": 2, "@graph": l.nodes});
+        let doc = json!({"@context": CONTEXT_URL, "schemaVersion": SCHEMA_VERSION, "@graph": l.nodes});
         vault_doorbell::validate_caps(&doc).unwrap();
 
         // Fresh: kept.
@@ -558,7 +565,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         for i in 0..(MAX_FILES + 2) {
             let mut doc = coding_agent(DEV, true);
-            doc["@graph"][0]["@id"] = json!(id(&format!("towerx-agent-{i:02}")));
+            doc["@graph"][0]["@id"] = json!(id(&format!("agent-towerx-agent-{i:02}")));
             doc["@graph"][1]["@id"] = json!(id(&format!("worker-w{i:02}-runtime")));
             doc["@graph"][1]["workerId"] = json!(format!("w{i:02}"));
             doc["@graph"][1]["runtimeOf"] = json!(id(&format!("worker-w{i:02}")));

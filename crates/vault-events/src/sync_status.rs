@@ -1,4 +1,4 @@
-//! Sync status and software inventory nodes for caps v2 (vault-ontology
+//! Sync status and software inventory nodes for caps v3 (vault-ontology
 //! PR #20, slice 7: AgentSyncStatus, HubSyncStatus, SoftwareInventory,
 //! InstalledSoftware).
 //!
@@ -617,7 +617,7 @@ mod tests {
     fn wrap(nodes: Vec<Value>) -> Value {
         json!({
             "@context": crate::caps::CONTEXT_URL,
-            "schemaVersion": 2,
+            "schemaVersion": crate::caps::SCHEMA_VERSION,
             "@graph": nodes,
         })
     }

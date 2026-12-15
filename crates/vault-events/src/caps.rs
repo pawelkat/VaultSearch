@@ -1,7 +1,7 @@
-//! Caps v2 for vault search, served on `vault/caps/<device>`.
+//! Caps v3 for vault search, served on `vault/caps/<device>`.
 //!
 //! The document is JSON-LD. Keys are ontology local names from
-//! `Ontology/caps-v2.schema.json`. This slice advertises `VaultSkill` only.
+//! `Ontology/caps-v3.schema.json`. This slice advertises `VaultSkill` only.
 //! `CodeSkill`, `codeRoot`, and `maxTokensSuggest` are left out until a later
 //! iteration. `ready` and `nCtx` are filled when a query arrives.
 //!
@@ -54,8 +54,10 @@ use crate::caps_fragments::FragmentDir;
 use crate::net::BoxError;
 
 pub const CAPS_PREFIX: &str = "vault/caps";
-pub const SCHEMA_VERSION: u64 = 2;
-pub const CONTEXT_URL: &str = "https://pawelkat.github.io/vault-ontology/context/caps-v2.jsonld";
+/// Caps v3 (vault-ontology PR #25): Ask providers are Zorg agents with IRI
+/// `id/agent-<workerId>`; a v2 document is treated as outdated by consumers.
+pub const SCHEMA_VERSION: u64 = 3;
+pub const CONTEXT_URL: &str = "https://pawelkat.github.io/vault-ontology/context/caps-v3.jsonld";
 pub const ID_BASE: &str = "https://pawelkat.github.io/vault-ontology/id/";
 
 /// Static facts for one host's vault-search chat provider.
@@ -179,14 +181,20 @@ pub fn identity(
     })
 }
 
-/// Caps v2 document. No `CodeSkill`, no `codeRoot`, no `maxTokensSuggest`, no nulls.
+/// IRI of this host's chat provider: the Zorg agent behind the doorbell worker
+/// `<device>-qwen`, i.e. `id/agent-<device>-qwen` (one IRI per agent, caps v3).
+pub fn chat_provider_iri(device: &str) -> String {
+    format!("{ID_BASE}agent-{device}-qwen")
+}
+
+/// Caps v3 document. No `CodeSkill`, no `codeRoot`, no `maxTokensSuggest`, no nulls.
 pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -> Value {
     let mut provider = Map::new();
     provider.insert(
         "@id".into(),
-        json!(format!("{ID_BASE}{}-qwen", identity.device)),
+        json!(chat_provider_iri(&identity.device)),
     );
-    provider.insert("@type".into(), json!("LlmChatProvider"));
+    provider.insert("@type".into(), json!("ChatProvider"));
     provider.insert("label".into(), json!(identity.label));
     provider.insert("comment".into(), json!(provider_comment(identity, live)));
     provider.insert(
@@ -871,14 +879,14 @@ mod tests {
                 launch: None,
             },
         );
-        assert_eq!(doc["schemaVersion"], 2);
+        assert_eq!(doc["schemaVersion"], 3);
         assert_eq!(doc["@context"], CONTEXT_URL);
         let provider = &doc["@graph"][0];
         assert_eq!(
             provider["@id"],
-            "https://pawelkat.github.io/vault-ontology/id/towerx-qwen"
+            "https://pawelkat.github.io/vault-ontology/id/agent-towerx-qwen"
         );
-        assert_eq!(provider["@type"], "LlmChatProvider");
+        assert_eq!(provider["@type"], "ChatProvider");
         assert_eq!(provider["providesSkill"], json!(["VaultSkill"]));
         assert_eq!(provider["requiresService"], json!(["LlamaServer"]));
         assert_eq!(provider["transport"], "ChatProxy");
@@ -1239,7 +1247,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
             .iter()
             .map(|node| node["@type"].as_str().unwrap())
             .collect();
-        assert!(types.contains(&"LlmChatProvider"));
+        assert!(types.contains(&"ChatProvider"));
         assert!(types.contains(&"ChatModel"));
         assert!(types.contains(&"WorkerRuntime"));
         vault_doorbell::validate_caps(&doc).unwrap();
@@ -1482,13 +1490,13 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
         assert_eq!(
             types,
             [
-                "LlmChatProvider",
-                "CodingAgentProvider",
+                "ChatProvider",
+                "CodingAgent",
                 "WorkerSnapshot",
                 "ZenohSession"
             ]
         );
-        let coding = node(&doc, "CodingAgentProvider").unwrap();
+        let coding = node(&doc, "CodingAgent").unwrap();
         assert_eq!(coding["ready"], true);
         assert_eq!(
             coding["handledByWorker"],
@@ -1501,12 +1509,12 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
             &sample_coding_agent_fragment("towerx", false),
         );
         let doc = get(&querier, "vault/caps/towerx").await.unwrap();
-        assert_eq!(node(&doc, "CodingAgentProvider").unwrap()["ready"], false);
+        assert_eq!(node(&doc, "CodingAgent").unwrap()["ready"], false);
 
         // Removed fragment: gone from the reply, the rest still served.
         std::fs::remove_file(dir.path().join("towerx-coding-agent.json")).unwrap();
         let doc = get(&querier, "vault/caps/towerx").await.unwrap();
-        assert!(node(&doc, "CodingAgentProvider").is_none());
+        assert!(node(&doc, "CodingAgent").is_none());
         vault_doorbell::validate_caps(&doc).unwrap();
 
         let doc = get(&querier, "vault/caps/nitro5")
@@ -1514,7 +1522,7 @@ ld_library_path = \"/home/pawel/cuda-13.2.0/lib64\"\n",
             .expect("nitro5 reply");
         vault_doorbell::validate_caps(&doc).unwrap();
         assert_eq!(
-            node(&doc, "CodingAgentProvider").unwrap()["hostedOn"]["deviceId"],
+            node(&doc, "CodingAgent").unwrap()["hostedOn"]["deviceId"],
             "nitro5"
         );
         assert!(node(&doc, "ZenohSession").is_some());

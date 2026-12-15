@@ -73,7 +73,7 @@ use zenoh::Session;
 /// also starts the Grok worker on the same session. A Grok config problem
 /// is logged and does not stop the Qwen worker.
 ///
-/// Each handle carries the worker's caps v2 `WorkerRuntime` node
+/// Each handle carries the worker's caps v3 `WorkerRuntime` node
 /// ([`Handle::runtime`]), built from the parsed config and `build`.
 pub async fn start(
     session: &Session,

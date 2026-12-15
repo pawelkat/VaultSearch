@@ -19,6 +19,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#approvalMode",
       "@type": "@vocab"
     },
+    "assimilationStatus": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#assimilationStatus",
+      "@type": "@vocab"
+    },
     "availableModel": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#availableModel",
       "@type": "@id",
@@ -30,6 +34,15 @@
     },
     "binaryVersion": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#binaryVersion"
+    },
+    "bridgedBy": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#bridgedBy",
+      "@type": "@id"
+    },
+    "capabilities": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#hasCapability",
+      "@type": "@vocab",
+      "@container": "@set"
     },
     "catchUpDone": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#catchUpDone",
@@ -93,6 +106,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#handledByWorker",
       "@type": "@id"
     },
+    "healthState": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#healthState",
+      "@type": "@vocab"
+    },
     "hostedOn": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#hostedOn",
       "@type": "@id"
@@ -132,6 +149,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#liveCount",
       "@type": "xsd:nonNegativeInteger"
     },
+    "livelinessKeys": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#livelinessKey",
+      "@container": "@set"
+    },
     "maxTokensSuggest": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
       "@type": "xsd:positiveInteger"
@@ -154,6 +175,11 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#observedAt",
       "@type": "xsd:dateTime"
     },
+    "observes": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#observes",
+      "@type": "@vocab",
+      "@container": "@set"
+    },
     "ontologyVersion": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ontologyVersion"
     },
@@ -169,6 +195,13 @@
     },
     "permissionMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#permissionMode"
+    },
+    "probeKind": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#probeKind",
+      "@type": "@vocab"
+    },
+    "probeTarget": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#probeTarget"
     },
     "providesSkill": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#providesSkill",
@@ -186,6 +219,11 @@
     },
     "quantization": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#quantization"
+    },
+    "reachedTargets": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#reachedTarget",
+      "@type": "@id",
+      "@container": "@set"
     },
     "ready": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ready",
@@ -260,8 +298,13 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#turnLimit",
       "@type": "xsd:positiveInteger"
     },
+    "unreachedTargets": {
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#unreachedTarget",
+      "@type": "@id",
+      "@container": "@set"
+    },
     "usesChatProvider": {
-      "@id": "https://pawelkat.github.io/vault-ontology/ns#usesChatProvider",
+      "@id": "https://pawelkat.github.io/vault-ontology/zorg#usesChatProvider",
       "@type": "@id"
     },
     "workerId": {
@@ -274,6 +317,59 @@
     "zenohRole": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#zenohRole"
     },
+    "AskProvider": "https://pawelkat.github.io/vault-ontology/zorg#AskProvider",
+    "Assimilated": "https://pawelkat.github.io/vault-ontology/zorg#Assimilated",
+    "AutonomousAgent": "https://pawelkat.github.io/vault-ontology/zorg#AutonomousAgent",
+    "Candidate": "https://pawelkat.github.io/vault-ontology/zorg#Candidate",
+    "ChatProvider": "https://pawelkat.github.io/vault-ontology/zorg#ChatProvider",
+    "CloudHost": "https://pawelkat.github.io/vault-ontology/zorg#CloudHost",
+    "CodingAgent": "https://pawelkat.github.io/vault-ontology/zorg#CodingAgent",
+    "Computer": "https://pawelkat.github.io/vault-ontology/zorg#Computer",
+    "ComputingDevice": "https://pawelkat.github.io/vault-ontology/zorg#ComputingDevice",
+    "DeviceBridge": "https://pawelkat.github.io/vault-ontology/zorg#DeviceBridge",
+    "EReader": "https://pawelkat.github.io/vault-ontology/zorg#EReader",
+    "EmbeddedDevice": "https://pawelkat.github.io/vault-ontology/zorg#EmbeddedDevice",
+    "HealthCheck": "https://pawelkat.github.io/vault-ontology/zorg#HealthCheck",
+    "HealthUnknown": "https://pawelkat.github.io/vault-ontology/zorg#HealthUnknown",
+    "Healthy": "https://pawelkat.github.io/vault-ontology/zorg#Healthy",
+    "HttpHealthProbe": "https://pawelkat.github.io/vault-ontology/zorg#HttpHealthProbe",
+    "HubHost": "https://pawelkat.github.io/vault-ontology/zorg#HubHost",
+    "IntelligentAgent": "https://pawelkat.github.io/vault-ontology/zorg#IntelligentAgent",
+    "Laptop": "https://pawelkat.github.io/vault-ontology/zorg#Laptop",
+    "LivelinessProbe": "https://pawelkat.github.io/vault-ontology/zorg#LivelinessProbe",
+    "Maintenance": "https://pawelkat.github.io/vault-ontology/zorg#Maintenance",
+    "MaintenanceCheck": "https://pawelkat.github.io/vault-ontology/zorg#MaintenanceCheck",
+    "MicrocontrollerBoard": "https://pawelkat.github.io/vault-ontology/zorg#MicrocontrollerBoard",
+    "MobileDevice": "https://pawelkat.github.io/vault-ontology/zorg#MobileDevice",
+    "ObservesCaps": "https://pawelkat.github.io/vault-ontology/zorg#ObservesCaps",
+    "ObservesHealthChecks": "https://pawelkat.github.io/vault-ontology/zorg#ObservesHealthChecks",
+    "ObservesLiveliness": "https://pawelkat.github.io/vault-ontology/zorg#ObservesLiveliness",
+    "ObservesPresence": "https://pawelkat.github.io/vault-ontology/zorg#ObservesPresence",
+    "ObservesWorkerSnapshots": "https://pawelkat.github.io/vault-ontology/zorg#ObservesWorkerSnapshots",
+    "Phone": "https://pawelkat.github.io/vault-ontology/zorg#Phone",
+    "PresenceProbe": "https://pawelkat.github.io/vault-ontology/zorg#PresenceProbe",
+    "Retired": "https://pawelkat.github.io/vault-ontology/zorg#Retired",
+    "RouterHost": "https://pawelkat.github.io/vault-ontology/zorg#RouterHost",
+    "SearchIndex": "https://pawelkat.github.io/vault-ontology/zorg#SearchIndex",
+    "Server": "https://pawelkat.github.io/vault-ontology/zorg#Server",
+    "TcpConnectProbe": "https://pawelkat.github.io/vault-ontology/zorg#TcpConnectProbe",
+    "ToolWorker": "https://pawelkat.github.io/vault-ontology/zorg#ToolWorker",
+    "Unhealthy": "https://pawelkat.github.io/vault-ontology/zorg#Unhealthy",
+    "Watch": "https://pawelkat.github.io/vault-ontology/zorg#Watch",
+    "WorkerHost": "https://pawelkat.github.io/vault-ontology/zorg#WorkerHost",
+    "Workstation": "https://pawelkat.github.io/vault-ontology/zorg#Workstation",
+    "ZMonitor": "https://pawelkat.github.io/vault-ontology/zorg#ZMonitor",
+    "ZMonitorHost": "https://pawelkat.github.io/vault-ontology/zorg#ZMonitorHost",
+    "ZMonitoring": "https://pawelkat.github.io/vault-ontology/zorg#ZMonitoring",
+    "ZenohQueryProbe": "https://pawelkat.github.io/vault-ontology/zorg#ZenohQueryProbe",
+    "ZorgAgent": "https://pawelkat.github.io/vault-ontology/zorg#ZorgAgent",
+    "ZorgBridge": "https://pawelkat.github.io/vault-ontology/zorg#ZorgBridge",
+    "ZorgClient": "https://pawelkat.github.io/vault-ontology/zorg#ZorgClient",
+    "ZorgEdgeDevice": "https://pawelkat.github.io/vault-ontology/zorg#ZorgEdgeDevice",
+    "ZorgEntity": "https://pawelkat.github.io/vault-ontology/zorg#ZorgEntity",
+    "ZorgHost": "https://pawelkat.github.io/vault-ontology/zorg#ZorgHost",
+    "ZorgMember": "https://pawelkat.github.io/vault-ontology/zorg#ZorgMember",
+    "ZorgPeer": "https://pawelkat.github.io/vault-ontology/zorg#ZorgPeer",
     "schemaVersion": null,
     "@graph": null,
     "linkBase": null

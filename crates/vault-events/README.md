@@ -442,7 +442,7 @@ Zenoh session.
   sender check; allowlist, quiet hours, a `flock` shared with the worker,
   and rollback still apply).
 - **Worker runtime.** Each doorbell worker that actually started adds one
-  caps v2 `WorkerRuntime` node to `vault/caps/<device>`, appended to
+  caps v3 `WorkerRuntime` node to `vault/caps/<device>`, appended to
   `@graph` after the provider and any `ChatModel` nodes. Every worker
   reports `binaryVersion`, `gitCommit` and `ontologyVersion`. A Grok worker
   also reports the effective `outputMode`, `diagMode`, `finishGraceSecs`,
@@ -539,12 +539,12 @@ query:
 - Directory: `--caps-dir` / `VAULT_EVENTS_CAPS_DIR`, default
   `$XDG_CONFIG_HOME/vault-events/caps.d`, else `~/.config/vault-events/caps.d`.
   A missing directory adds nothing. `--no-caps-dir` turns it off.
-- A fragment is a complete caps v2 document (`@context`, `schemaVersion: 2`,
+- A fragment is a complete caps v3 document (`@context`, `schemaVersion: 3`,
   non-empty `@graph`) in a `*.json` file. Files starting with `.` are
   ignored, so writers write a dot temp file and rename it into place. At
   most 32 files of 64 KiB each, read in file-name order.
-- Each file must pass the bundled `caps-v2.schema.json`. Every node must be
-  one of `LlmChatProvider`, `EmbeddingIndexProvider`, `CodingAgentProvider`,
+- Each file must pass the bundled `caps-v3.schema.json`. Every node must be
+  one of `ChatProvider`, `SearchIndex`, `CodingAgent`,
   `ChatModel`, `WorkerRuntime`, `WorkerSnapshot`, and belong to this device
   (`hostedOn` is this device, or `publishedOn` is `id/<device>`). One bad node
   skips the whole file; a skipped file is logged once per version and the
@@ -559,8 +559,9 @@ query:
 
 The first user is the Strands coding agent (`pawelkat/strands-agent`,
 `strands-agent caps --write [--watch 60]`), which writes
-`caps.d/<device>-coding-agent.json` with a `CodingAgentProvider` and a
-`WorkerSnapshot` node (vault-ontology PR #19). `vault-events caps
+`caps.d/<device>-coding-agent.json` with a `CodingAgent` node
+(`id/agent-<workerId>`) and a `WorkerSnapshot` node. A fragment still on
+`schemaVersion` 2 is skipped (`schemaVersion is not 3`). `vault-events caps
 --caps-dir DIR` shows the merged document locally without Zenoh.
 
 `vault-events caps-get <device> [--connect tcp/HOST:7447] [--summary]` does a
@@ -568,16 +569,25 @@ Zenoh GET of `vault/caps/<device>`, prints every reply and checks each
 against the bundled schema (exit 1 when nothing answers or a reply is
 invalid).
 
-The bundled `caps-v2.schema.json`, `caps-v2.context.jsonld` and
-`worker.schema.json` in `crates/vault-doorbell/schema` (and
-`ONTOLOGY_VERSION` = `0.1.0+ee5e6e5`) come from vault-ontology PR #19 at
-`ee5e6e5`, which adds `CodingAgentProvider`. That PR was not merged when
-they were copied; refresh them when it merges.
+The bundled `caps-v3.schema.json` and `caps-v3.context.jsonld` in
+`crates/vault-doorbell/schema` (and `ONTOLOGY_VERSION` = `0.1.0+8c65ae3`) come
+from vault-ontology PR #25 at `8c65ae3` (caps v3, breaking: `ChatProvider`,
+`CodingAgent`, `SearchIndex`, agent IRIs `id/agent-<workerId>`,
+`schemaVersion` 3). That PR was not merged when they were copied; refresh them
+when it merges. `worker.schema.json` is unchanged.
+
+### Caps v3 (breaking)
+
+The chat provider node is `"@type": "ChatProvider"` with `@id`
+`id/agent-<device>-qwen` (the Zorg agent behind the doorbell worker
+`<device>-qwen`); every document this crate and `vault-doorbell` publish has
+`schemaVersion` 3. VaultHome built against caps v3 shows a host still on v2 as
+"caps outdated", so update every publisher on a device together.
 
 ## Sync status and software inventory in caps
 
 Terms from vault-ontology #20 (merged as 9624f2a). The bundled
-crates/vault-doorbell/schema/caps-v2.schema.json and the context are copied
+crates/vault-doorbell/schema/caps-v3.schema.json and the context are copied
 from that commit, so caps-get accepts the new node types.
 
 **Agent** (vault/caps/<device>): every caps reply also carries
