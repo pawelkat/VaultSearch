@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pawelkat.github.io/vault-ontology/schema/caps-v2.schema.json",
-  "title": "vault/caps/<device> caps v2 (JSON-LD)",
-  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Provider nodes (LlmChatProvider, EmbeddingIndexProvider, CodingAgentProvider), optional ChatModel nodes, optional WorkerRuntime or WorkerSnapshot nodes and an optional ZenohSession node. schemaVersion is helper-only (the document format version, not a software version and not an RDF predicate). Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime or WorkerSnapshot node reports the effective settings of one doorbell worker (live, optional); WorkerSnapshot requires observedAt, WorkerRuntime does not. runsRelease names SoftwareRelease IRIs and is omitted when unknown. a device without a search provider may publish only these nodes. Never put secret values in a worker node. A CodingAgentProvider names its chat provider (usesChatProvider) and its doorbell Worker (handledByWorker) by IRI and does not repeat the model, the context size or any path; its software versions are runsRelease on the WorkerSnapshot of that worker. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none. An AgentSyncStatus or HubSyncStatus node says how a device's vault sync is doing (a Snapshot: observedAt is required). A device publishes at most one AgentSyncStatus, and the hub publishes a HubSyncStatus. Hub-only and agent-only fields are not interchangeable. A SoftwareInventory node lists the programs installed on one device as InstalledSoftware nodes: which program, which SoftwareRelease (the only place a version or commit is written), whether it runs. A device has at most one entry per program. Documents without these nodes stay valid; a consumer on an older copy of this schema rejects the new node types, so roll consumers out before publishers.",
+  "$id": "https://pawelkat.github.io/vault-ontology/schema/caps-v3.schema.json",
+  "title": "vault/caps/<device> caps v3 (JSON-LD)",
+  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Ask provider nodes (ChatProvider, CodingAgent; @id vid:agent-<workerId>) and SearchIndex nodes, optional ChatModel nodes, optional WorkerRuntime or WorkerSnapshot nodes and an optional ZenohSession node. schemaVersion is helper-only (the document format version, not a software version and not an RDF predicate). Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime or WorkerSnapshot node reports the effective settings of one doorbell worker (live, optional); WorkerSnapshot requires observedAt, WorkerRuntime does not. runsRelease names SoftwareRelease IRIs and is omitted when unknown. a device without an Ask provider or search index may publish only these nodes. Never put secret values in a worker node. A CodingAgent names its ChatProvider (usesChatProvider) and its doorbell Worker (handledByWorker) by IRI and does not repeat the model, the context size or any path; its software versions are runsRelease on the WorkerSnapshot of that worker. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none. An AgentSyncStatus or HubSyncStatus node says how a device's vault sync is doing (a Snapshot: observedAt is required). A device publishes at most one AgentSyncStatus, and the hub publishes a HubSyncStatus. Hub-only and agent-only fields are not interchangeable. A SoftwareInventory node lists the programs installed on one device as InstalledSoftware nodes: which program, which SoftwareRelease (the only place a version or commit is written), whether it runs. A device has at most one entry per program. A Zorg member node (@id the device IRI, @type Device plus leaf classes from zorg.ttl) says what a device is and does in Zorg, its assimilationStatus, its livelinessKeys and its capabilities; a ZMonitor node says a device runs a service that observes Zorg health (capability ZMonitoring, the sources it observes); a DeviceBridge node is the bridge that answers for devices that cannot publish caps; a HealthCheck node is one probe result for a device or service (a Snapshot: observedAt is required); a ZorgAgent node (IntelligentAgent, AutonomousAgent or ToolWorker, @id vid:agent-<workerId>) is a software actor hosted on the device, and a MaintenanceCheck node (Snapshot, @id the agent's IRI plus -maintenance) lists the entities an agent with the Maintenance capability reached. Documents without these nodes stay valid; a consumer on an older copy of this schema rejects the new node types, so roll consumers out before publishers.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -14,7 +14,7 @@
     "@context": {
       "oneOf": [
         {
-          "const": "https://pawelkat.github.io/vault-ontology/context/caps-v2.jsonld"
+          "const": "https://pawelkat.github.io/vault-ontology/context/caps-v3.jsonld"
         },
         {
           "type": "object"
@@ -25,7 +25,7 @@
       ]
     },
     "schemaVersion": {
-      "const": 2
+      "const": 3
     },
     "@graph": {
       "type": "array",
@@ -53,9 +53,9 @@
               },
               "@type": {
                 "enum": [
-                  "LlmChatProvider",
-                  "EmbeddingIndexProvider",
-                  "CodingAgentProvider"
+                  "ChatProvider",
+                  "SearchIndex",
+                  "CodingAgent"
                 ]
               },
               "label": {
@@ -164,41 +164,41 @@
                     "ToolMcp"
                   ]
                 },
-                "description": "CodingAgentProvider only. Tool kinds enabled in the process now."
+                "description": "CodingAgent only. Tool kinds enabled in the process now."
               },
               "approvalMode": {
                 "enum": [
                   "ApprovalNone"
                 ],
-                "description": "CodingAgentProvider only. Today only ApprovalNone: approvals are skipped for now. Deferred; more values are expected once the security work happens."
+                "description": "CodingAgent only. Today only ApprovalNone: approvals are skipped for now. Deferred; more values are expected once the security work happens."
               },
               "workspaceScoped": {
                 "type": "boolean",
-                "description": "CodingAgentProvider only. True: file and shell tools confined to one working directory. False: unrestricted, the agent may write anywhere (the current value). No path is advertised."
+                "description": "CodingAgent only. True: file and shell tools confined to one working directory. False: unrestricted, the agent may write anywhere (the current value). No path is advertised."
               },
               "resumableSessions": {
                 "type": "boolean",
-                "description": "CodingAgentProvider only. A run can be continued by session id."
+                "description": "CodingAgent only. A run can be continued by session id."
               },
               "turnLimit": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "CodingAgentProvider only. Most agent-loop turns for one request."
+                "description": "CodingAgent only. Most agent-loop turns for one request."
               },
               "activeSessions": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "CodingAgentProvider only. Live count of sessions held now. Zero is a value."
+                "description": "CodingAgent only. Live count of sessions held now. Zero is a value."
               },
               "usesChatProvider": {
                 "type": "string",
-                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+",
-                "description": "CodingAgentProvider only. IRI of the LlmChatProvider whose model it calls. Model and context are read from that provider."
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9.]+)*$",
+                "description": "CodingAgent only. IRI of the ChatProvider (vid:agent-<workerId>) whose model it calls. Model and context are read from that provider."
               },
               "handledByWorker": {
                 "type": "string",
                 "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/worker-[a-z0-9]+(-[a-z0-9]+)*$",
-                "description": "CodingAgentProvider only. IRI of the doorbell Worker that takes its requests (runnerKind StrandsAgent)."
+                "description": "CodingAgent only. IRI of the doorbell Worker that takes its requests (runnerKind StrandsAgent)."
               },
               "ready": {
                 "type": "boolean"
@@ -232,7 +232,7 @@
                 "if": {
                   "properties": {
                     "@type": {
-                      "const": "LlmChatProvider"
+                      "const": "ChatProvider"
                     }
                   },
                   "required": [
@@ -245,6 +245,11 @@
                     "requiresService"
                   ],
                   "properties": {
+                    "@id": {
+                      "type": "string",
+                      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9.]+)*$",
+                      "description": "vid:agent-<workerId>: the same IRI as the agent in instances/zorg-agents.ttl, so live and static facts join."
+                    },
                     "transport": {
                       "const": "ChatProxy"
                     },
@@ -328,7 +333,7 @@
                 "if": {
                   "properties": {
                     "@type": {
-                      "const": "EmbeddingIndexProvider"
+                      "const": "SearchIndex"
                     }
                   },
                   "required": [
@@ -456,7 +461,7 @@
                 "if": {
                   "properties": {
                     "@type": {
-                      "const": "CodingAgentProvider"
+                      "const": "CodingAgent"
                     }
                   },
                   "required": [
@@ -472,6 +477,11 @@
                     "requiresService"
                   ],
                   "properties": {
+                    "@id": {
+                      "type": "string",
+                      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9.]+)*$",
+                      "description": "vid:agent-<workerId>: the same IRI as the agent in instances/zorg-agents.ttl, so live and static facts join."
+                    },
                     "transport": {
                       "const": "Doorbell"
                     },
@@ -1293,6 +1303,510 @@
                 }
               }
             ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "deviceId",
+              "assimilationStatus"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The device IRI (vid:note4c)."
+              },
+              "@type": {
+                "type": "array",
+                "minItems": 3,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "Device",
+                    "CloudHost",
+                    "EReader",
+                    "Laptop",
+                    "MicrocontrollerBoard",
+                    "Phone",
+                    "Server",
+                    "Watch",
+                    "Workstation",
+                    "HubHost",
+                    "RouterHost",
+                    "WorkerHost",
+                    "ZMonitorHost",
+                    "ZorgBridge",
+                    "ZorgClient",
+                    "ZorgEdgeDevice",
+                    "ZorgPeer"
+                  ]
+                },
+                "allOf": [
+                  {
+                    "contains": {
+                      "const": "Device"
+                    }
+                  },
+                  {
+                    "contains": {
+                      "enum": [
+                        "CloudHost",
+                        "EReader",
+                        "Laptop",
+                        "MicrocontrollerBoard",
+                        "Phone",
+                        "Server",
+                        "Watch",
+                        "Workstation"
+                      ]
+                    }
+                  },
+                  {
+                    "contains": {
+                      "enum": [
+                        "HubHost",
+                        "RouterHost",
+                        "WorkerHost",
+                        "ZMonitorHost",
+                        "ZorgBridge",
+                        "ZorgClient",
+                        "ZorgEdgeDevice",
+                        "ZorgPeer"
+                      ]
+                    }
+                  }
+                ],
+                "description": "Device, what it is (Phone, Server, Laptop, ...) and what it does in Zorg (RouterHost, ZorgClient, ...), as leaf classes. The superclasses are in zorg.ttl."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "assimilationStatus": {
+                "enum": [
+                  "Assimilated",
+                  "Candidate",
+                  "Retired"
+                ]
+              },
+              "livelinessKeys": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_*-]+)*$"
+                },
+                "description": "Zenoh liveliness keys whose token means this is alive (vault/presence/towerx, devices/towerx-power). Omit when it has none."
+              },
+              "capabilities": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "ZMonitoring"
+                  ]
+                },
+                "description": "Zorg capabilities (ZMonitoring)."
+              },
+              "bridgedBy": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*-bridge$",
+                "description": "ZorgEdgeDevice only. The DeviceBridge that answers its queryables."
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "required": [
+                    "bridgedBy"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "@type": {
+                      "contains": {
+                        "const": "ZorgEdgeDevice"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "hostedOn",
+              "capabilities",
+              "observes"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*-zmonitor$",
+                "description": "The device IRI plus -zmonitor."
+              },
+              "@type": {
+                "const": "ZMonitor"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostedOn": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "@id",
+                  "@type",
+                  "deviceId"
+                ],
+                "properties": {
+                  "@id": {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                  },
+                  "@type": {
+                    "const": "Device"
+                  },
+                  "deviceId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              },
+              "capabilities": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "ZMonitoring"
+                  ]
+                },
+                "description": "Zorg capabilities (ZMonitoring).",
+                "contains": {
+                  "const": "ZMonitoring"
+                }
+              },
+              "observes": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "ObservesCaps",
+                    "ObservesHealthChecks",
+                    "ObservesLiveliness",
+                    "ObservesPresence",
+                    "ObservesWorkerSnapshots"
+                  ]
+                },
+                "description": "Sources it reads today."
+              },
+              "livelinessKeys": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_*-]+)*$"
+                },
+                "description": "Zenoh liveliness keys whose token means this is alive (vault/presence/towerx, devices/towerx-power). Omit when it has none."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "hostedOn"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*-bridge$",
+                "description": "The device IRI plus -bridge."
+              },
+              "@type": {
+                "const": "DeviceBridge"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostedOn": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "@id",
+                  "@type",
+                  "deviceId"
+                ],
+                "properties": {
+                  "@id": {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                  },
+                  "@type": {
+                    "const": "Device"
+                  },
+                  "deviceId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              },
+              "livelinessKeys": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_*-]+)*$"
+                },
+                "description": "Zenoh liveliness keys whose token means this is alive (vault/presence/towerx, devices/towerx-power). Omit when it has none."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "snapshotOf",
+              "publishedOn",
+              "observedAt",
+              "probeKind",
+              "healthState"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*-health$",
+                "description": "The checked thing's IRI plus -health."
+              },
+              "@type": {
+                "const": "HealthCheck"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "snapshotOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The checked device, router, worker or service."
+              },
+              "publishedOn": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Device that ran the probe."
+              },
+              "observedAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+                "description": "When the probe ran."
+              },
+              "probeKind": {
+                "enum": [
+                  "HttpHealthProbe",
+                  "LivelinessProbe",
+                  "PresenceProbe",
+                  "TcpConnectProbe",
+                  "ZenohQueryProbe"
+                ]
+              },
+              "probeTarget": {
+                "type": "string",
+                "pattern": "^[^\\s@]{1,160}$",
+                "description": "Key, locator or URL probed, no credentials. Optional."
+              },
+              "healthState": {
+                "enum": [
+                  "HealthUnknown",
+                  "Healthy",
+                  "Unhealthy"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "hostedOn",
+              "assimilationStatus"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9]+)*(-[a-z0-9]+)+$",
+                "description": "vid:agent- plus the workerId (the worker id starts with the device id)."
+              },
+              "@type": {
+                "enum": [
+                  "AutonomousAgent",
+                  "IntelligentAgent",
+                  "ToolWorker"
+                ],
+                "description": "A leaf class of ZorgAgent."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostedOn": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "@id",
+                  "@type",
+                  "deviceId"
+                ],
+                "properties": {
+                  "@id": {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/.+"
+                  },
+                  "@type": {
+                    "const": "Device"
+                  },
+                  "deviceId": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              },
+              "assimilationStatus": {
+                "enum": [
+                  "Assimilated",
+                  "Candidate",
+                  "Retired"
+                ]
+              },
+              "livelinessKeys": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_*-]+)*$"
+                },
+                "description": "Zenoh liveliness keys whose token means this is alive (vault/presence/towerx, devices/towerx-power). Omit when it has none."
+              },
+              "capabilities": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "const": "Maintenance"
+                },
+                "description": "Zorg capabilities of an agent (Maintenance: it can fix or modify other entities)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "snapshotOf",
+              "publishedOn",
+              "observedAt",
+              "reachedTargets"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9]+)*(-[a-z0-9]+)+-maintenance$",
+                "description": "The agent's IRI plus -maintenance."
+              },
+              "@type": {
+                "const": "MaintenanceCheck"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "snapshotOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/agent-[a-z0-9]+(-[a-z0-9]+)*(-[a-z0-9]+)+$",
+                "description": "The agent with the Maintenance capability."
+              },
+              "publishedOn": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Device that ran the probes."
+              },
+              "observedAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+                "description": "When the probes ran."
+              },
+              "reachedTargets": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$"
+                },
+                "description": "Entities the agent reached. Empty when none."
+              },
+              "unreachedTargets": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$"
+                },
+                "description": "Entities it tried and could not reach. Omit when none failed."
+              }
+            }
           }
         ]
       }

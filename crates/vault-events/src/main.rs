@@ -94,7 +94,7 @@ async fn caps_get(
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
         match vault_doorbell::validate_caps(&doc) {
-            Ok(()) => eprintln!("{}: valid caps v2 (bundled schema)", sample.key_expr()),
+            Ok(()) => eprintln!("{}: valid caps v3 (bundled schema)", sample.key_expr()),
             Err(e) => {
                 eprintln!("{}: INVALID: {e}", sample.key_expr());
                 invalid += 1;
@@ -255,7 +255,7 @@ enum Cmd {
         /// `availableModel` out of the caps document.
         #[arg(long)]
         caps_allowlist: Option<PathBuf>,
-        /// Directory of local caps fragments (caps v2 documents, `*.json`)
+        /// Directory of local caps fragments (caps v3 documents, `*.json`)
         /// whose nodes are appended to every `vault/caps/<device>` reply.
         /// Default: `$XDG_CONFIG_HOME/vault-events/caps.d`, else
         /// `~/.config/vault-events/caps.d`. A missing directory adds nothing.
@@ -276,7 +276,7 @@ enum Cmd {
         #[arg(long)]
         no_caps_status: bool,
     },
-    /// Print one caps v2 document for vault search, after a live probe. Exits.
+    /// Print one caps v3 document for vault search, after a live probe. Exits.
     Caps {
         /// Device id, for example `towerx`.
         #[arg(long)]
@@ -295,7 +295,7 @@ enum Cmd {
         /// Llama allowlist. Default: `~/.config/llama-server/models.toml`.
         #[arg(long)]
         allowlist: Option<PathBuf>,
-        /// Directory of local caps fragments (caps v2 documents, `*.json`)
+        /// Directory of local caps fragments (caps v3 documents, `*.json`)
         /// whose nodes are appended to every `vault/caps/<device>` reply.
         /// Default: `$XDG_CONFIG_HOME/vault-events/caps.d`, else
         /// `~/.config/vault-events/caps.d`. A missing directory adds nothing.
@@ -310,7 +310,7 @@ enum Cmd {
         caps_fragment_live_secs: u64,
     },
     /// Ask the network for `vault/caps/<device>` (a Zenoh GET), print the
-    /// reply and check it against the bundled caps v2 schema. Exits 1 when
+    /// reply and check it against the bundled caps v3 schema. Exits 1 when
     /// nothing answers or a reply is invalid.
     CapsGet {
         /// Device id, for example `towerx`.
@@ -406,7 +406,7 @@ enum Cmd {
     /// Print the WorkerRuntime nodes for this host's doorbell config.
     /// No Zenoh, no network, nothing written.
     DoorbellSettings {
-        /// Pretty-print the runtime-only caps v2 document.
+        /// Pretty-print the runtime-only caps v3 document.
         #[arg(long)]
         json: bool,
     },

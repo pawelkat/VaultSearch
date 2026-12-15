@@ -83,7 +83,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// This worker's caps v2 `WorkerRuntime` node, when the host built one.
+    /// This worker's caps v3 `WorkerRuntime` node, when the host built one.
     pub fn runtime(&self) -> Option<&serde_json::Value> {
         self.runtime.as_ref()
     }

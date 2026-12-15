@@ -1,4 +1,4 @@
-//! `WorkerRuntime` nodes of caps v2 (vault-ontology ee5e6e5, PR #19, not merged yet).
+//! `WorkerRuntime` nodes of caps v3 (schema copied from vault-ontology PR #25 at 8c65ae3).
 //!
 //! One node per doorbell worker: the settings the process is running with
 //! right now, read from the parsed host config. The same nodes go on
@@ -17,11 +17,13 @@ use serde_json::{json, Map, Value};
 use crate::config::{GrokWorker, Host, Settings};
 
 pub const CAPS_CONTEXT_URL: &str =
-    "https://pawelkat.github.io/vault-ontology/context/caps-v2.jsonld";
+    "https://pawelkat.github.io/vault-ontology/context/caps-v3.jsonld";
+/// Caps document version (vault-ontology caps v3).
+pub const CAPS_SCHEMA_VERSION: u64 = 3;
 pub const CAPS_ID_BASE: &str = "https://pawelkat.github.io/vault-ontology/id/";
 /// `owl:versionInfo` of the bundled ontology plus the vault-ontology commit
 /// the files in `schema/` were copied from. Update both on a refresh.
-pub const ONTOLOGY_VERSION: &str = "0.1.0+ee5e6e5";
+pub const ONTOLOGY_VERSION: &str = "0.1.0+8c65ae3";
 
 /// What this build is. Fields the build cannot vouch for stay `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -254,12 +256,12 @@ pub fn runtime_nodes(host: &Host, build: &BuildInfo) -> Vec<Value> {
     nodes
 }
 
-/// A caps v2 document that holds only `WorkerRuntime` nodes, for a device
+/// A caps v3 document that holds only `WorkerRuntime` nodes, for a device
 /// without a search provider.
 pub fn runtime_document(nodes: &[Value]) -> Value {
     json!({
         "@context": CAPS_CONTEXT_URL,
-        "schemaVersion": 2,
+        "schemaVersion": CAPS_SCHEMA_VERSION,
         "@graph": nodes,
     })
 }
@@ -605,7 +607,7 @@ mod tests {
     #[test]
     fn worker_runtime_keys_are_context_terms() {
         let context: Value =
-            serde_json::from_str(include_str!("../schema/caps-v2.context.jsonld")).unwrap();
+            serde_json::from_str(include_str!("../schema/caps-v3.context.jsonld")).unwrap();
         let terms = context["@context"].as_object().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let nodes = runtime_nodes(&host_in(dir.path()), &clean_build());
@@ -616,7 +618,7 @@ mod tests {
             }
             assert!(
                 terms.contains_key(key),
-                "{key} is not a term in caps-v2.context.jsonld"
+                "{key} is not a term in caps-v3.context.jsonld"
             );
         }
     }
