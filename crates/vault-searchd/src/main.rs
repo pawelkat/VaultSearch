@@ -551,12 +551,19 @@ fn reindex_inner(app: &App) -> Result<(), String> {
                 }
                 if stats.loaded > 0 || stats.removed > 0 || !stats.errors.is_empty() {
                     eprintln!(
-                        "vault-searchd: graph: loaded={} unchanged={} removed={}",
-                        stats.loaded, stats.unchanged, stats.removed
+                        "vault-searchd: graph: loaded={} unchanged={} removed={} resolved={}",
+                        stats.loaded, stats.unchanged, stats.removed, stats.resolved_triples
                     );
                 }
                 if !stats.errors.is_empty() {
                     eprintln!("vault-searchd: graph: {}", stats.errors.join("; "));
+                }
+                if !stats.link_mismatches.is_empty() {
+                    eprintln!(
+                        "vault-searchd: graph: {} link/id mismatch(es): {}",
+                        stats.link_mismatches.len(),
+                        stats.link_mismatches.join("; ")
+                    );
                 }
                 if app.graph_suggest {
                     if let Err(err) = graph::suggest_tags(&app.graph, &app.embedder, app.dim) {

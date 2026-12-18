@@ -246,11 +246,11 @@ pub fn chip_sparql(tag: &str) -> Result<String, String> {
     Ok(format!(
         "PREFIX vault: <{VAULT_NS}>\n\
          PREFIX skos: <{SKOS}>\n\
-         SELECT DISTINCT ?note ?title WHERE {{ GRAPH ?g {{\n  \
+         SELECT DISTINCT ?note ?title WHERE {{\n  \
            {{ ?note vault:hasTag ?tag ; vault:title ?title . ?tag skos:broader* <{iri}> . }}\n  \
            UNION {{ ?note vault:linksTo ?target ; vault:title ?title . <{iri}> skos:exactMatch ?target . }}\n  \
            UNION {{ ?note vault:about ?inst ; vault:title ?title . ?inst a ?cls . ?cls <http://www.w3.org/2000/01/rdf-schema#subClassOf>* ?mapped . <{iri}> skos:closeMatch ?mapped . }}\n\
-         }} }} LIMIT 50\n"
+         }} LIMIT 50\n"
     ))
 }
 

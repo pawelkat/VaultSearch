@@ -16,6 +16,10 @@ pub struct GraphSync {
     pub removed: u64,
     pub unchanged: u64,
     pub errors: Vec<String>,
+    /// Triples in the resolved-links graph after this sync.
+    pub resolved_triples: u64,
+    /// Link / id problems reported by `resolve_links` (`path: kind: detail`).
+    pub link_mismatches: Vec<String>,
 }
 
 pub fn snapshot_path(index: &Path) -> PathBuf {
@@ -98,11 +102,28 @@ pub fn sync_graph(vault: &Path, graph: &VaultGraph) -> Result<GraphSync, String>
         graph.remove_file(info.path).map_err(|e| e.to_string())?;
         removed += 1;
     }
+    // Resolution depends on every loaded file, so it runs once after the scan. It is
+    // milliseconds and rebuilds the resolved graph from scratch, so it is safe to repeat.
+    let mut resolved_triples = 0;
+    let mut link_mismatches = Vec::new();
+    match graph.resolve_links() {
+        Ok(report) => {
+            resolved_triples = report.triples;
+            link_mismatches = report
+                .mismatches
+                .iter()
+                .map(|m| format!("{}: {} ({}): {}", m.path, m.kind, m.key, m.detail))
+                .collect();
+        }
+        Err(e) => errors.push(format!("resolve_links: {e}")),
+    }
     Ok(GraphSync {
         loaded,
         removed,
         unchanged,
         errors,
+        resolved_triples,
+        link_mismatches,
     })
 }
 

@@ -3,6 +3,10 @@
 //! The note IRI is path-based (`urn:vault:note:<path>`). A rename is a new
 //! IRI. Frontmatter keys mapped here: `type`, `date`, `created`, `tags`,
 //! `status`, `project`, plus `title` and `about`.
+//!
+//! Step 1a adds `iri:` (`vault:stableId`), frontmatter ontology links (`vault:<key>`, one
+//! `urn:vault:fmlink:` record per position) and their `<key>_id` / `<key>_ids`
+//! (`urn:vault:idref:` records). See `resolve.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -191,6 +195,8 @@ pub fn note_quads(path: &str, markdown: &str) -> Result<Vec<Quad>, String> {
             b.graph.clone(),
         ));
     }
+
+    step1a(&mut b, path, &fm)?;
 
     let mut seen_links = BTreeSet::new();
     for target in scan_wikilinks(&prose) {
@@ -544,6 +550,154 @@ fn scan_wikilinks(body: &str) -> Vec<String> {
         rest = &after[end + 2..];
     }
     out
+}
+
+/// Frontmatter keys with a meaning of their own; never mapped as ontology link relations.
+const RESERVED_KEYS: &[&str] = &[
+    "iri", "type", "status", "date", "created", "tags", "title", "about", "project", "aliases",
+    "alias",
+];
+
+fn clean_value(v: &str) -> String {
+    unquote(crate::resolve::strip_inline_comment(v.trim()))
+        .trim()
+        .to_string()
+}
+
+fn values_of(v: &Fm) -> (Vec<String>, bool) {
+    match v {
+        Fm::Scalar(s) => (vec![clean_value(s)], false),
+        Fm::List(items) => (items.iter().map(|i| clean_value(i)).collect(), true),
+    }
+}
+
+/// The wikilink target inside a property value (`"[[TowerX|T]]"` -> `TowerX`), or `None`.
+fn wikilink_in(value: &str) -> Option<String> {
+    let t = value.trim();
+    let inner = t.strip_prefix("[[")?.strip_suffix("]]")?;
+    let target = inner.split('|').next().unwrap_or(inner);
+    let target = target.split('#').next().unwrap_or(target).trim();
+    (!target.is_empty()).then(|| target.to_string())
+}
+
+fn step1a(b: &mut NoteQuads, path: &str, fm: &BTreeMap<String, Fm>) -> Result<(), String> {
+    use crate::resolve::{expand_id, fm_link_quads, id_ref_quads, length_issue_quads};
+
+    if let Some(v) = fm.get("aliases").or_else(|| fm.get("alias")) {
+        for a in values_of(v).0 {
+            if !a.is_empty() {
+                b.lit(&format!("{VAULT_NS}alias"), Literal::new_simple_literal(a))?;
+            }
+        }
+    }
+
+    if let Some(v) = fm.get("iri") {
+        let raw = values_of(v).0.into_iter().next().unwrap_or_default();
+        if !raw.is_empty() {
+            match expand_id(&raw) {
+                Ok(iri) => b.iri(&format!("{VAULT_NS}stableId"), &iri)?,
+                Err(e) => b.quads.extend(id_ref_quads(
+                    path,
+                    "iri",
+                    None,
+                    &raw,
+                    Err(e.kind()),
+                    false,
+                    &b.graph,
+                )?),
+            }
+        }
+    }
+
+    // Link keys and their `_id` / `_ids` partners.
+    let mut link_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut id_keys: BTreeMap<String, (Vec<String>, bool)> = BTreeMap::new();
+    for (key, v) in fm {
+        if let Some(base) = key.strip_suffix("_ids") {
+            if !base.is_empty() {
+                id_keys.insert(base.to_string(), (values_of(v).0, true));
+            }
+            continue;
+        }
+        if let Some(base) = key.strip_suffix("_id") {
+            if !base.is_empty() {
+                id_keys.insert(base.to_string(), (values_of(v).0, false));
+            }
+            continue;
+        }
+        if RESERVED_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let (vals, _) = values_of(v);
+        let links: Vec<String> = vals.iter().filter_map(|x| wikilink_in(x)).collect();
+        if !links.is_empty() {
+            link_keys.insert(key.clone(), links);
+        }
+    }
+
+    let mut keys: BTreeSet<String> = link_keys.keys().cloned().collect();
+    keys.extend(id_keys.keys().cloned());
+    for key in keys {
+        let links = link_keys.get(&key).cloned().unwrap_or_default();
+        for (i, target) in links.iter().enumerate() {
+            let iri = link_target_iri(target);
+            if NamedNode::new(&iri).is_err() {
+                continue;
+            }
+            b.iri(&format!("{VAULT_NS}{key}"), &iri)?;
+            b.quads
+                .extend(fm_link_quads(path, &key, i, &iri, &b.graph)?);
+        }
+        let Some((ids, id_is_list)) = id_keys.get(&key) else {
+            continue;
+        };
+        let ids: Vec<&String> = ids.iter().filter(|x| !x.is_empty()).collect();
+        if !links.is_empty() && links.len() != ids.len() {
+            let detail = format!(
+                "{key} has {} link(s) but {key}_id{} has {} id(s)",
+                links.len(),
+                if *id_is_list { "s" } else { "" },
+                ids.len()
+            );
+            b.quads
+                .extend(length_issue_quads(path, &key, &detail, &b.graph)?);
+        }
+        for (i, raw) in ids.iter().enumerate() {
+            let index = if *id_is_list || ids.len() > 1 {
+                Some(i)
+            } else {
+                None
+            };
+            match expand_id(raw) {
+                Ok(iri) => {
+                    b.quads.extend(id_ref_quads(
+                        path,
+                        &key,
+                        index,
+                        raw,
+                        Ok(&iri),
+                        *id_is_list,
+                        &b.graph,
+                    )?);
+                    if links.is_empty() {
+                        // ID-only reference: the relation points straight at the entity.
+                        b.iri(&format!("{VAULT_NS}{key}"), &iri)?;
+                        b.iri(&format!("{VAULT_NS}linksTo"), &iri)?;
+                    }
+                }
+                Err(e) => b.quads.extend(id_ref_quads(
+                    path,
+                    &key,
+                    index,
+                    raw,
+                    Err(e.kind()),
+                    *id_is_list,
+                    &b.graph,
+                )?),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
