@@ -19,6 +19,7 @@ use oxigraph::store::Store;
 
 mod note;
 mod querylang;
+mod resolve;
 mod snapshot;
 mod tags;
 
@@ -27,6 +28,7 @@ pub use querylang::{
     chip_sparql, compare_query_text, compile_json_query, lexical_short_ids, note_schema_card,
     QuerySizeCompare, ShortId,
 };
+pub use resolve::{expand_id, LinkMismatch, ResolveReport, RESOLVED_GRAPH};
 pub use snapshot::{decode_snapshot_file, encode_snapshot_file, sha256_hex};
 pub use tags::{cosine, rank_vectors, tags_shacl, SUGGESTED_GRAPH};
 
@@ -103,6 +105,8 @@ pub struct VaultGraph {
     variant: String,
     hashes: Mutex<BTreeMap<String, String>>,
     questions: Mutex<VecDeque<(String, String)>>,
+    /// Mismatches from the last `resolve_links` (also refreshed by `restore`).
+    mismatches: Mutex<Vec<resolve::LinkMismatch>>,
 }
 
 fn assemble(store: Store, variant: String) -> VaultGraph {
@@ -111,6 +115,7 @@ fn assemble(store: Store, variant: String) -> VaultGraph {
         variant,
         hashes: Mutex::new(BTreeMap::new()),
         questions: Mutex::new(VecDeque::new()),
+        mismatches: Mutex::new(Vec::new()),
     }
 }
 
@@ -395,7 +400,34 @@ impl VaultGraph {
         let mut map = self.hashes.lock().map_err(|_| err("hash lock"))?;
         map.clear();
         map.extend(pairs);
+        drop(map);
+        // Older snapshots may predate resolution or hold a stale resolved graph.
+        self.resolve_links()?;
         Ok(())
+    }
+
+    /// Resolve wikilinks and stable ids across all loaded files (Step 1a).
+    ///
+    /// Rebuilds the named graph [`RESOLVED_GRAPH`] from scratch: body and frontmatter
+    /// wikilinks are resolved to the target note (`vault:linksTo` the note, and its stable
+    /// id from `iri:` or from an instance's `vault:vaultNote`), frontmatter relations
+    /// `vault:<key>` gain the resolved note and the id written beside the link, and an id
+    /// is used when the link no longer resolves. Load order does not matter. Problems are
+    /// reported, never fatal; see [`VaultGraph::link_mismatches`].
+    pub fn resolve_links(&self) -> Result<ResolveReport, GraphError> {
+        let report = resolve::resolve(&self.store).map_err(err)?;
+        if let Ok(mut m) = self.mismatches.lock() {
+            *m = report.mismatches.clone();
+        }
+        Ok(report)
+    }
+
+    /// Link / id problems found by the last [`VaultGraph::resolve_links`] (empty before it).
+    pub fn link_mismatches(&self) -> Vec<LinkMismatch> {
+        self.mismatches
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     /// Replace the suggestion graph. Asserted note graphs are not touched.
