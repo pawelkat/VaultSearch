@@ -16,6 +16,15 @@ pub enum IpcRequest {
     Sparql {
         query: String,
     },
+    /// Compact schema card generated from the ontology Turtle in the graph.
+    /// classes keeps those classes plus their parents; filter keeps classes
+    /// mentioning the keyword plus their parents. Read-only.
+    SchemaCard {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        classes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -152,6 +161,18 @@ pub struct IpcResponse {
     /// Source files loaded into the graph (status, when the graph is on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_files: Option<u64>,
+    /// Schema card text, one line per class (op: schema_card only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_card: Option<String>,
+    /// Class lines in the returned card (op: schema_card only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_count: Option<u64>,
+    /// Distinct properties on those class lines (op: schema_card only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_count: Option<u64>,
+    /// "ontology" or "builtin" (op: schema_card only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Daemon build, vault-searchd <version>+<short sha> (status only;
     /// absent from daemons built before it existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]

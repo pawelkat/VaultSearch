@@ -57,6 +57,8 @@ enum Cmd {
     Reindex(ReindexArgs),
     /// Print a running daemon's index, embedder, and sync health.
     Status(StatusArgs),
+    /// Print the ontology schema card from a running daemon.
+    SchemaCard(SchemaCardArgs),
 }
 
 #[derive(clap::Args)]
@@ -130,6 +132,46 @@ struct ReindexArgs {
     timeout_secs: u64,
 }
 
+#[derive(clap::Args)]
+struct SchemaCardArgs {
+    /// Keep only these classes (plus their parents). Repeatable or comma-separated.
+    #[arg(long = "class", value_delimiter = ',')]
+    classes: Vec<String>,
+    /// Keep classes mentioning this keyword (plus their parents).
+    #[arg(long)]
+    filter: Option<String>,
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Print the raw JSON reply instead of the card text.
+    #[arg(long)]
+    json: bool,
+}
+
+fn schema_card_client(args: SchemaCardArgs) -> Result<(), String> {
+    let socket = args.socket.unwrap_or_else(default_socket);
+    let response = roundtrip(
+        &socket,
+        &IpcRequest::SchemaCard {
+            classes: args.classes,
+            filter: args.filter,
+        },
+    )?;
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "schema_card failed".into()));
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", response.schema_card.unwrap_or_default());
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = match cli.cmd {
@@ -137,6 +179,7 @@ fn main() {
         Cmd::Query(args) => query(args),
         Cmd::Reindex(args) => reindex_client(args),
         Cmd::Status(args) => status_client(args),
+        Cmd::SchemaCard(args) => schema_card_client(args),
     };
     if let Err(err) = result {
         eprintln!("vault-searchd: {err}");
@@ -368,6 +411,7 @@ fn handle_conn(app: &App, stream: UnixStream) -> Result<(), String> {
         IpcRequest::Status => Ok(status(app)),
         IpcRequest::Reindex => reindex(app).map(|_| status(app)),
         IpcRequest::Sparql { query } => sparql(app, &query),
+        IpcRequest::SchemaCard { classes, filter } => schema_card(app, &classes, filter.as_deref()),
     };
     let response = match response {
         Ok(response) => response,
@@ -468,6 +512,40 @@ fn sparql(app: &App, query: &str) -> Result<IpcResponse, String> {
         vars: Some(rows.vars),
         rows: Some(rows.rows),
         elapsed_ms: Some(rows.elapsed_ms),
+        graph_triples: app.graph.triple_count().ok(),
+        graph_files: app
+            .graph
+            .loaded_files()
+            .ok()
+            .map(|files| files.len() as u64),
+        ..Default::default()
+    })
+}
+
+/// Compact schema card generated from the ontology Turtle in the graph
+/// (cached in vault-graph until a .ttl file changes). Falls back to the fixed
+/// note card when no ontology class is loaded.
+fn schema_card(app: &App, classes: &[String], filter: Option<&str>) -> Result<IpcResponse, String> {
+    if !app.graph_on {
+        return Err("graph is off (--no-graph)".into());
+    }
+    if classes.len() > 200 || classes.iter().any(|c| c.len() > 200) {
+        return Err("too many or too long class names".into());
+    }
+    if filter.is_some_and(|f| f.len() > 200) {
+        return Err("filter is too long".into());
+    }
+    let card = app
+        .graph
+        .schema_card_filtered(classes.to_vec(), filter.map(str::to_string))
+        .map_err(|e| e.to_string())?;
+    let text = card.text();
+    Ok(IpcResponse {
+        ok: true,
+        schema_card: Some(text),
+        class_count: Some(card.classes.len() as u64),
+        property_count: Some(card.property_count as u64),
+        source: Some(card.source.to_string()),
         graph_triples: app.graph.triple_count().ok(),
         graph_files: app
             .graph
