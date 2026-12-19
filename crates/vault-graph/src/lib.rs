@@ -20,6 +20,7 @@ use oxigraph::store::Store;
 mod note;
 mod querylang;
 mod resolve;
+mod schema;
 mod snapshot;
 mod tags;
 
@@ -29,6 +30,7 @@ pub use querylang::{
     QuerySizeCompare, ShortId,
 };
 pub use resolve::{expand_id, LinkMismatch, ResolveReport, RESOLVED_GRAPH};
+pub use schema::{CardClass, CardProperty, SchemaCard};
 pub use snapshot::{decode_snapshot_file, encode_snapshot_file, sha256_hex};
 pub use tags::{cosine, rank_vectors, tags_shacl, SUGGESTED_GRAPH};
 
@@ -107,6 +109,13 @@ pub struct VaultGraph {
     questions: Mutex<VecDeque<(String, String)>>,
     /// Mismatches from the last `resolve_links` (also refreshed by `restore`).
     mismatches: Mutex<Vec<resolve::LinkMismatch>>,
+    /// Generated schema card, rebuilt after any Turtle file or snapshot change.
+    schema_card: Mutex<Option<std::sync::Arc<SchemaCard>>>,
+    /// Number of times the schema card was generated (tests, diagnostics).
+    schema_builds: std::sync::atomic::AtomicU64,
+    /// Bumped on every schema invalidation, so a card built while the store
+    /// changed is not cached.
+    schema_epoch: std::sync::atomic::AtomicU64,
 }
 
 fn assemble(store: Store, variant: String) -> VaultGraph {
@@ -116,6 +125,9 @@ fn assemble(store: Store, variant: String) -> VaultGraph {
         hashes: Mutex::new(BTreeMap::new()),
         questions: Mutex::new(VecDeque::new()),
         mismatches: Mutex::new(Vec::new()),
+        schema_card: Mutex::new(None),
+        schema_builds: std::sync::atomic::AtomicU64::new(0),
+        schema_epoch: std::sync::atomic::AtomicU64::new(0),
     }
 }
 
@@ -149,7 +161,7 @@ fn file_graph_iri(path: &str) -> String {
     format!("{FILE_GRAPH_PREFIX}{}", note::encode_path(path))
 }
 
-fn file_path_of(graph_iri: &str) -> Option<String> {
+pub(crate) fn file_path_of(graph_iri: &str) -> Option<String> {
     let enc = graph_iri.strip_prefix(FILE_GRAPH_PREFIX)?;
     let bytes = enc.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -176,6 +188,58 @@ fn check_iri(iri: &str) -> Result<NamedNode, GraphError> {
 }
 
 impl VaultGraph {
+    fn invalidate_schema(&self) {
+        use std::sync::atomic::Ordering;
+        if let Ok(mut c) = self.schema_card.lock() {
+            self.schema_epoch.fetch_add(1, Ordering::SeqCst);
+            *c = None;
+        }
+    }
+
+    /// The schema card generated from the loaded ontology Turtle, cached until a
+    /// Turtle file is loaded, replaced or removed, or a snapshot is restored.
+    /// When no ontology class is loaded, the fixed note card is returned
+    /// (source = builtin).
+    pub fn schema_card_model(&self) -> Result<std::sync::Arc<SchemaCard>, GraphError> {
+        use std::sync::atomic::Ordering;
+        let mut slot = self.schema_card.lock().map_err(|_| err("schema lock"))?;
+        if let Some(card) = slot.as_ref() {
+            return Ok(card.clone());
+        }
+        let epoch = self.schema_epoch.load(Ordering::SeqCst);
+        let card = std::sync::Arc::new(schema::build(&self.store).map_err(err)?);
+        self.schema_builds.fetch_add(1, Ordering::SeqCst);
+        if self.schema_epoch.load(Ordering::SeqCst) == epoch {
+            *slot = Some(card.clone());
+        }
+        Ok(card)
+    }
+
+    /// Text of the generated schema card, optionally filtered. classes keeps the
+    /// named classes plus their parents; query keeps classes that mention the
+    /// keyword (name, parent, property, individual) plus their parents.
+    /// Both empty means the whole card.
+    pub fn schema_card_filtered(
+        &self,
+        classes: Vec<String>,
+        query: Option<String>,
+    ) -> Result<SchemaCard, GraphError> {
+        let card = self.schema_card_model()?;
+        let mut out: SchemaCard = (*card).clone();
+        if !classes.is_empty() {
+            out = out.filtered_classes(&classes);
+        }
+        if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+            out = out.filtered_query(&q);
+        }
+        Ok(out)
+    }
+
+    /// How many times the schema card was generated since this graph was opened.
+    pub fn schema_card_builds(&self) -> u64 {
+        self.schema_builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn load_into(&self, name: &str, ttl: &[u8]) -> Result<(), GraphError> {
         let graph = NamedNode::new(file_graph_iri(name)).map_err(err)?;
         let parser = RdfParser::from_format(RdfFormat::Turtle)
@@ -184,6 +248,7 @@ impl VaultGraph {
         loader.load_from_slice(parser, ttl).map_err(err)?;
         loader.commit().map_err(err)?;
         self.remember(name, ttl);
+        self.invalidate_schema();
         Ok(())
     }
 
@@ -270,6 +335,11 @@ impl VaultGraph {
 
 #[uniffi::export]
 impl VaultGraph {
+    /// Generated schema card text (cached; see schema_card_model).
+    pub fn schema_card(&self) -> Result<String, GraphError> {
+        Ok(self.schema_card_model()?.text())
+    }
+
     /// In-memory store (works in every build).
     #[uniffi::constructor]
     pub fn new_in_memory() -> Result<Arc<Self>, GraphError> {
@@ -335,6 +405,7 @@ impl VaultGraph {
         self.store.insert_named_graph(&graph).map_err(err)?;
         self.store.extend(quads).map_err(err)?;
         self.remember(&path, ttl.as_bytes());
+        self.invalidate_schema();
         // Duplicate triples inside one document collapse, so report what the store really holds.
         let stored = self.file_triple_count(path.clone())?;
         Ok(FileLoadReport {
@@ -397,6 +468,7 @@ impl VaultGraph {
                 return Err(err(e));
             }
         }
+        self.invalidate_schema();
         let mut map = self.hashes.lock().map_err(|_| err("hash lock"))?;
         map.clear();
         map.extend(pairs);
@@ -475,6 +547,7 @@ impl VaultGraph {
         let graph = check_iri(&file_graph_iri(&path))?;
         let n = self.file_triple_count(path.clone())?;
         self.store.remove_named_graph(&graph).map_err(err)?;
+        self.invalidate_schema();
         if let Ok(mut map) = self.hashes.lock() {
             map.remove(&path);
         }
