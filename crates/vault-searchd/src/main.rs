@@ -316,6 +316,8 @@ fn serve(args: ServeArgs) -> Result<(), String> {
         graph_path,
         graph_suggest: args.graph_suggest && !args.no_graph,
     });
+    // Reconcile offline removals/narrowing before serving any request (no embedder needed).
+    reconcile_on_startup(&app);
     let scanner = Arc::clone(&app);
     std::thread::spawn(move || loop {
         if let Err(err) = reindex(&scanner) {
@@ -619,13 +621,71 @@ fn reindex(app: &App) -> Result<bool, String> {
     result.map(|()| true)
 }
 
+/// Fast, embedder-free startup reconciliation: prunes any notes or Turtle files
+/// that disappeared while `vault-searchd` was stopped (for example after
+/// `vault-events` narrowed a note's audience locally) from both the graph
+/// (plus its persisted N-Quads snapshot) and the SQLite search index before
+/// accepting client connections.
+fn reconcile_on_startup(app: &App) {
+    if app.graph_on {
+        match graph::sync_graph(&app.vault, &app.graph) {
+            Ok(stats) => {
+                if stats.loaded > 0 || stats.removed > 0 || !app.graph_path.is_file() {
+                    if let Err(err) = graph::save_snapshot(&app.graph_path, &app.graph) {
+                        eprintln!("vault-searchd: startup graph snapshot: {err}");
+                    }
+                }
+                if stats.removed > 0 {
+                    eprintln!(
+                        "vault-searchd: startup graph reconcile pruned {} removed file(s)",
+                        stats.removed
+                    );
+                }
+            }
+            Err(err) => eprintln!("vault-searchd: startup graph reconcile: {err}"),
+        }
+    }
+    match collect_notes(&app.vault) {
+        Ok(notes) => {
+            let stamps = notes
+                .iter()
+                .map(|(path, mtime, _)| Stamp {
+                    path: path.clone(),
+                    mtime_ns: *mtime,
+                })
+                .collect::<Vec<_>>();
+            match app.index.plan(&stamps) {
+                Ok(plan) if !plan.delete.is_empty() => {
+                    if let Err(err) = app.index.delete(&plan.delete) {
+                        eprintln!("vault-searchd: startup index prune: {err}");
+                    } else {
+                        eprintln!(
+                            "vault-searchd: startup index reconcile pruned {} removed note(s)",
+                            plan.delete.len()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("vault-searchd: startup index plan: {err}"),
+            }
+        }
+        Err(err) => eprintln!("vault-searchd: startup collect_notes: {err}"),
+    }
+}
+
 fn reindex_inner(app: &App) -> Result<(), String> {
     if app.graph_on {
         // Graph first: it is milliseconds, embedding is seconds.
         match graph::sync_graph(&app.vault, &app.graph) {
             Ok(stats) => {
-                if let Err(err) = graph::save_snapshot(&app.graph_path, &app.graph) {
-                    eprintln!("vault-searchd: graph snapshot: {err}");
+                let mut snapshot_dirty =
+                    stats.loaded > 0 || stats.removed > 0 || !app.graph_path.is_file();
+                if snapshot_dirty {
+                    if let Err(err) = graph::save_snapshot(&app.graph_path, &app.graph) {
+                        eprintln!("vault-searchd: graph snapshot: {err}");
+                    } else {
+                        snapshot_dirty = false;
+                    }
                 }
                 if stats.loaded > 0 || stats.removed > 0 || !stats.errors.is_empty() {
                     eprintln!(
@@ -644,10 +704,16 @@ fn reindex_inner(app: &App) -> Result<(), String> {
                     );
                 }
                 if app.graph_suggest {
-                    if let Err(err) = graph::suggest_tags(&app.graph, &app.embedder, app.dim) {
-                        eprintln!("vault-searchd: graph suggest: {err}");
+                    match graph::suggest_tags(&app.graph, &app.embedder, app.dim) {
+                        Ok(_) => {
+                            if let Err(err) = graph::save_snapshot(&app.graph_path, &app.graph) {
+                                eprintln!("vault-searchd: graph snapshot (suggest): {err}");
+                            }
+                        }
+                        Err(err) => eprintln!("vault-searchd: graph suggest: {err}"),
                     }
                 }
+                let _ = snapshot_dirty;
             }
             Err(err) => eprintln!("vault-searchd: graph: {err}"),
         }
@@ -661,6 +727,11 @@ fn reindex_inner(app: &App) -> Result<(), String> {
         })
         .collect::<Vec<_>>();
     let plan = app.index.plan(&stamps).map_err(|e| e.to_string())?;
+    // Prune removed/narrowed notes BEFORE embedding so stale snippets never linger
+    // even when the embedder is unreachable or fails on another note.
+    if !plan.delete.is_empty() {
+        app.index.delete(&plan.delete).map_err(|e| e.to_string())?;
+    }
     let by_path: HashMap<_, _> = notes
         .into_iter()
         .map(|(path, mtime, full)| (path, (mtime, full)))
@@ -684,7 +755,6 @@ fn reindex_inner(app: &App) -> Result<(), String> {
             }
         }
     }
-    app.index.delete(&plan.delete).map_err(|e| e.to_string())?;
     Ok(())
 }
 

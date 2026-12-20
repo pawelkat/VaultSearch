@@ -66,7 +66,7 @@ pub fn relevant_path(vault: &Path, path: &Path) -> bool {
     if rel.split('/').any(|s| s.starts_with('.')) {
         return false;
     }
-    if indexable_path(&rel) {
+    if indexable_path(&rel) || vault_graph::graph_source_kind(&rel).is_some() {
         return true;
     }
     match std::fs::symlink_metadata(path) {
@@ -287,6 +287,15 @@ mod tests {
         std::fs::write(v.join("image.png"), b"x").unwrap();
         assert!(relevant_path(v, &v.join("a.md")));
         assert!(relevant_path(v, &v.join("Projects/b.markdown")));
+        assert!(relevant_path(v, &v.join("Ontology/instances/devices.ttl")));
+        assert!(relevant_path(
+            v,
+            &v.join("Ontology/instances/shared/security.ttl")
+        ));
+        assert!(relevant_path(
+            v,
+            &v.join("Ontology/instances/zones/pawel/private.ttl")
+        ));
         assert!(relevant_path(v, &v.join("Projects")), "existing folder");
         assert!(relevant_path(v, &v.join("Gone")), "removed folder");
         assert!(relevant_path(v, v), "vault root");
