@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -271,6 +271,59 @@ impl VaultGraph {
         if let Ok(mut map) = self.hashes.lock() {
             map.insert(path.to_string(), snapshot::sha256_hex(bytes));
         }
+    }
+
+    /// Remove any quads from `SUGGESTED_GRAPH` whose subject tag is no longer
+    /// declared as a `skos:Concept` in any remaining asserted graph.
+    fn prune_orphan_tag_suggestions(&self) -> Result<u64, GraphError> {
+        let suggested = check_iri(tags::SUGGESTED_GRAPH)?;
+        let mut stale_quads = Vec::new();
+        let mut suggested_quads = Vec::new();
+        for q in self.store.quads_for_pattern(
+            None,
+            None,
+            None,
+            Some(oxigraph::model::GraphNameRef::NamedNode(suggested.as_ref())),
+        ) {
+            suggested_quads.push(q.map_err(err)?);
+        }
+        if suggested_quads.is_empty() {
+            return Ok(0);
+        }
+        let rdf_type = check_iri(note::RDF_TYPE)?;
+        let skos_concept = check_iri(&format!("{}Concept", note::SKOS))?;
+        let mut live_tags = std::collections::HashSet::new();
+        for q in self.store.quads_for_pattern(
+            None,
+            Some(rdf_type.as_ref()),
+            Some(oxigraph::model::TermRef::NamedNode(skos_concept.as_ref())),
+            None,
+        ) {
+            let q = q.map_err(err)?;
+            if matches!(
+                q.graph_name,
+                GraphName::NamedNode(ref g) if g.as_str() == tags::SUGGESTED_GRAPH
+            ) {
+                continue;
+            }
+            live_tags.insert(q.subject);
+        }
+        let mut kept = 0usize;
+        for q in suggested_quads {
+            if live_tags.contains(&q.subject) {
+                kept += 1;
+            } else {
+                stale_quads.push(q);
+            }
+        }
+        let removed = stale_quads.len() as u64;
+        for q in &stale_quads {
+            self.store.remove(q).map_err(err)?;
+        }
+        if kept == 0 {
+            self.store.remove_named_graph(&suggested).map_err(err)?;
+        }
+        Ok(removed)
     }
 
     fn run(&self, sparql: &str) -> Result<QueryRows, GraphError> {
@@ -543,6 +596,8 @@ impl VaultGraph {
     }
 
     /// Drop a file's graph. Returns how many triples it held (0 if it was not loaded).
+    /// Also prunes any tag suggestions in `SUGGESTED_GRAPH` whose tag no longer appears
+    /// in any remaining file graph so narrowed/removed notes never leak via suggestions.
     pub fn remove_file(&self, path: String) -> Result<u64, GraphError> {
         let graph = check_iri(&file_graph_iri(&path))?;
         let n = self.file_triple_count(path.clone())?;
@@ -551,6 +606,7 @@ impl VaultGraph {
         if let Ok(mut map) = self.hashes.lock() {
             map.remove(&path);
         }
+        self.prune_orphan_tag_suggestions()?;
         Ok(n)
     }
 
@@ -573,37 +629,44 @@ impl VaultGraph {
     /// Every loaded file graph (from `load_file` or `load_turtle`/`load_dir`) with its triple count,
     /// sorted by path. Graphs that are not `urn:vault:file:` ones (none today) are skipped.
     pub fn loaded_files(&self) -> Result<Vec<FileInfo>, GraphError> {
-        let mut out = Vec::new();
+        let mut paths = std::collections::BTreeSet::new();
         for g in self.store.named_graphs() {
             let g = g.map_err(err)?;
             let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g else {
                 continue;
             };
-            let Some(path) = file_path_of(n.as_str()) else {
-                continue;
-            };
+            if let Some(path) = file_path_of(n.as_str()) {
+                paths.insert(path);
+            }
+        }
+        if let Ok(map) = self.hashes.lock() {
+            for path in map.keys() {
+                paths.insert(path.clone());
+            }
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
             let triples = self.file_triple_count(path.clone())?;
             out.push(FileInfo { path, triples });
         }
-        out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 
-    /// Load every `*.ttl` directly inside `dir` (host path); parse errors are collected per file.
+    /// Load every `*.ttl` inside `dir` recursively (host path), supporting flat
+    /// `*.ttl` as well as partitioned subdirectories such as `shared/*.ttl` and
+    /// `zones/<zone-slug>/*.ttl`. Hidden entries and symlinks are skipped; parse
+    /// errors are collected per file.
     pub fn load_dir(&self, dir: String) -> Result<LoadReport, GraphError> {
         let t0 = Instant::now();
         let before = self.store.len().map_err(err)?;
         let mut files = 0u32;
         let mut errors = Vec::new();
-        let mut names: Vec<_> = fs::read_dir(Path::new(&dir))
-            .map_err(err)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "ttl"))
-            .collect();
-        names.sort_by_key(|e| e.file_name());
-        for e in names {
-            let name = e.file_name().to_string_lossy().into_owned();
-            match fs::read(e.path()) {
+        let root = Path::new(&dir);
+        let mut entries = Vec::new();
+        collect_ttl_files(root, root, &mut entries).map_err(err)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in entries {
+            match fs::read(&path) {
                 Ok(bytes) => match self.load_into(&name, &bytes) {
                     Ok(()) => files += 1,
                     Err(x) => errors.push(format!("{name}: {x}")),
@@ -719,6 +782,40 @@ impl VaultGraph {
             })
             .unwrap_or(0)
     }
+}
+
+fn collect_ttl_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_ttl_files(root, &path, out)?;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if path.extension().is_none_or(|x| x != "ttl") {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(root) {
+            out.push((rel.to_string_lossy().replace('\\', "/"), path));
+        }
+    }
+    Ok(())
 }
 
 /// Howard Hinnant's civil_from_days; days since 1970-01-01.
