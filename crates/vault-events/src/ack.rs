@@ -47,6 +47,9 @@ pub struct TransferAck {
     pub status: AckStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Vault-relative path, or empty when redacted on the wire for
+    /// `vault:hidePathsFromNonMembers true`.
+    #[serde(default)]
     pub path: String,
     pub bytes: u64,
     pub duration_ms: u64,
@@ -167,7 +170,9 @@ pub async fn publish(
     sha256: &str,
     ack: &TransferAck,
 ) -> Result<(), BoxError> {
-    crate::key::validate_rel(&ack.path).map_err(|e| format!("ack path: {e}"))?;
+    if !ack.path.is_empty() {
+        crate::key::validate_rel(&ack.path).map_err(|e| format!("ack path: {e}"))?;
+    }
     let k = ack_key(sha256, device)?;
     session
         .put(k, ack.encode()?)

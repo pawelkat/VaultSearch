@@ -224,8 +224,53 @@ pub fn is_conflict_copy(path: &str) -> bool {
     path.contains(" (conflict ")
 }
 
+/// Recover the original note path from a conflict copy name produced by
+/// [`conflict_name_for`] (including numbered slots `... ) 2.md`).
+pub fn original_path_of(path: &str) -> Option<String> {
+    let (dir, file) = match path.rfind('/') {
+        Some(i) => (&path[..=i], &path[i + 1..]),
+        None => ("", path),
+    };
+    let (stem, ext) = match file.rfind('.') {
+        Some(i) if i > 0 => (&file[..i], &file[i..]),
+        _ => (file, ""),
+    };
+    let idx = stem.rfind(" (conflict ")?;
+    let rest = &stem[idx + " (conflict ".len()..];
+    let close = rest.find(')')?;
+    let after = &rest[close + 1..];
+    if !after.is_empty() {
+        let num = after.strip_prefix(' ')?;
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let orig_stem = &stem[..idx];
+    if orig_stem.is_empty() {
+        return None;
+    }
+    Some(format!("{dir}{orig_stem}{ext}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn original_path_of_roundtrips() {
+        assert_eq!(
+            original_path_of("Notes/a (conflict s24 2026-11-18).md").as_deref(),
+            Some("Notes/a.md")
+        );
+        assert_eq!(
+            original_path_of("Notes/a (conflict s24 2026-11-18) 2.md").as_deref(),
+            Some("Notes/a.md")
+        );
+        assert_eq!(
+            original_path_of("README (conflict box 2026-12-20)").as_deref(),
+            Some("README")
+        );
+        assert_eq!(original_path_of("Notes/normal.md"), None);
+    }
+
     use super::*;
     use crate::event::{sha256_hex, NoteEvent};
 

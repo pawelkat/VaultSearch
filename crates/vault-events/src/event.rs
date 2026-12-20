@@ -199,6 +199,11 @@ pub struct NoteEvent {
     /// Set instead of `content` when the bytes travel in chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<BlobInfo>,
+    /// Optional resolved audience IRIs attached by senders for non-universal
+    /// notes (e.g. conflict copies, blobs, tombstones) so receivers without
+    /// the parent note or blob bytes can enforce Option 1 filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -313,6 +318,7 @@ impl NoteEvent {
             content: Some(content),
             conflict: None,
             blob: None,
+            audience: None,
         }
     }
 
@@ -345,6 +351,7 @@ impl NoteEvent {
             },
             content: None,
             conflict: None,
+            audience: None,
             blob: Some(BlobInfo::new(size, chunk_size)),
         }
     }
@@ -373,6 +380,7 @@ impl NoteEvent {
             content: None,
             conflict: None,
             blob: None,
+            audience: None,
         }
     }
 
@@ -410,6 +418,7 @@ impl NoteEvent {
             stamp: self.stamp.clone(),
             content: None,
             conflict: self.conflict.clone(),
+            audience: None,
             blob: Some(BlobInfo::new(c.len() as u64, chunk_size)),
         })
     }
@@ -429,6 +438,7 @@ impl NoteEvent {
             content: Some(bytes),
             conflict: self.conflict.clone(),
             blob: None,
+            audience: None,
         })
     }
 

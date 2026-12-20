@@ -148,6 +148,54 @@ pub async fn fetch_history(
     Ok(None)
 }
 
+/// Result of a `vault/hub/access/<path>` query during catch-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessStatus {
+    /// The note still exists on the hub, this peer previously held it, and its
+    /// audience was narrowed so this peer is no longer allowed to hold it.
+    Revoked,
+    /// Either the note is absent from the hub, or this peer has no proof of
+    /// prior possession (never leaks restricted paths).
+    Absent,
+}
+
+/// Reply body of the hub's `vault/hub/access/<path>` queryable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessReply {
+    pub format: u32,
+    pub access: AccessStatus,
+}
+
+/// Ask the hub whether a locally tracked note absent from `vault/hub/index`
+/// was narrowed away from `from` (proof of prior possession via `local_sha`).
+/// Returns `Ok(None)` if no hub answers (e.g. older hub without access checks).
+pub async fn fetch_access(
+    session: &Session,
+    path: &str,
+    from: &str,
+    local_sha: &str,
+    timeout: Duration,
+) -> Result<Option<AccessStatus>, BoxError> {
+    let k = key::path_to_access_key(path)?;
+    let selector = format!("{};sha={}", with_from(&k, from), local_sha);
+    let replies = session
+        .get(selector)
+        .target(QueryTarget::All)
+        .consolidation(ConsolidationMode::None)
+        .allowed_destination(Locality::Remote)
+        .timeout(timeout)
+        .await?;
+    while let Ok(reply) = replies.recv_async().await {
+        if let Ok(sample) = reply.result() {
+            let bytes = sample.payload().to_bytes();
+            let r: AccessReply = serde_json::from_slice(&bytes)?;
+            return Ok(Some(r.access));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,7 +25,8 @@ use crate::claims;
 use crate::conflict::{self, Decision};
 use crate::event::{cause, now_ms, sha256_hex, BlobInfo, ConflictInfo, NoteEvent, Stamp};
 use crate::key;
-use crate::net;
+use crate::net::{self, AccessStatus};
+use crate::policy::{self, Policy, ResolvedAudience};
 use crate::presence;
 use crate::state::AgentState;
 use crate::sync_status::CatchUpError;
@@ -111,6 +112,10 @@ pub struct AgentCore {
     pub on_caught_up: Vec<Arc<vault_doorbell::NoteTrigger>>,
     /// Sync status for caps (AgentSyncStatus).
     pub status: crate::sync_status::Tracker,
+    /// Option 1 security policy (loaded from `<vault>/Ontology` or `--policy-dir`).
+    pub policy: Policy,
+    /// Optional explicit Ontology/ directory override.
+    pub policy_dir: Option<PathBuf>,
     dirty: bool,
 }
 
@@ -131,6 +136,8 @@ impl AgentCore {
             chunk_size: blob::DEFAULT_CHUNK_SIZE,
             on_caught_up: Vec::new(),
             status: crate::sync_status::Tracker::new(),
+            policy: Policy::allow_all(),
+            policy_dir: None,
             dirty: false,
         }
     }
@@ -180,6 +187,135 @@ impl AgentCore {
         self.dirty = true;
     }
 
+    /// Reload the security policy from `policy_dir` (when set) or
+    /// `<vault>/Ontology`. Missing files fall back to `Policy::allow_all`.
+    pub fn reload_policy(&mut self) {
+        let dir = self
+            .policy_dir
+            .clone()
+            .unwrap_or_else(|| self.fs.root().join("Ontology"));
+        match Policy::load_from_dir(&dir) {
+            Ok(pol) => self.policy = pol,
+            Err(e) => tracing::warn!(
+                "agent policy load from {} failed: {e}; keeping previous policy",
+                dir.display()
+            ),
+        }
+    }
+
+    /// Resolve the audience of a local vault file (conflict copies inherit
+    /// their original note's audience when present).
+    pub fn audience_for_local(&self, rel: &str) -> ResolvedAudience {
+        if let Some(orig) = conflict::original_path_of(rel) {
+            if let Ok(abs) = self.fs.abs(&orig) {
+                if abs.is_file() {
+                    let head = policy::is_markdown_path(&orig)
+                        .then(|| policy::read_file_head(&abs).ok())
+                        .flatten();
+                    return self.policy.effective_audience(&orig, head.as_deref());
+                }
+            }
+        }
+        let head = policy::is_markdown_path(rel)
+            .then(|| {
+                self.fs
+                    .abs(rel)
+                    .ok()
+                    .and_then(|abs| policy::read_file_head(&abs).ok())
+            })
+            .flatten();
+        self.policy.effective_audience(rel, head.as_deref())
+    }
+
+    /// Resolve the audience of an incoming `NoteEvent` (conflict copies inherit
+    /// their original note's audience when present locally).
+    pub fn audience_for_event(&self, ev: &NoteEvent, src: Option<&Path>) -> ResolvedAudience {
+        if let Some(targets) = &ev.audience {
+            if !targets.is_empty() {
+                return ResolvedAudience {
+                    targets: targets.iter().cloned().collect(),
+                    source: policy::VisibilitySource::Explicit,
+                };
+            }
+        }
+        if let Some(orig) = policy::conflict_origin_of(ev) {
+            if let Ok(abs) = self.fs.abs(&orig) {
+                if abs.is_file() {
+                    let head = policy::is_markdown_path(&orig)
+                        .then(|| policy::read_file_head(&abs).ok())
+                        .flatten();
+                    return self.policy.effective_audience(&orig, head.as_deref());
+                }
+            }
+        }
+        let head: Option<Vec<u8>> = if let Some(c) = &ev.content {
+            Some(c.clone())
+        } else if let Some(p) = src {
+            policy::is_markdown_path(&ev.stamp.path)
+                .then(|| policy::read_file_head(p).ok())
+                .flatten()
+        } else {
+            None
+        };
+        self.policy
+            .effective_audience(&ev.stamp.path, head.as_deref())
+    }
+
+    /// Whether this device is allowed to hold `ev`.
+    pub fn is_event_allowed(&self, ev: &NoteEvent, src: Option<&Path>) -> bool {
+        let aud = self.audience_for_event(ev, src);
+        self.policy.is_device_allowed(&self.device, &aud)
+    }
+
+    /// Whether paths should be redacted on wire acks for `ev`.
+    pub fn hide_paths_for_event(&self, ev: &NoteEvent, src: Option<&Path>) -> bool {
+        let aud = self.audience_for_event(ev, src);
+        self.policy.hide_paths_for(&aud)
+    }
+
+    /// Remove `path` locally (disk + tracked state) without publishing a
+    /// global tombstone. Used when a note's audience is narrowed away from
+    /// this device.
+    pub fn revoke_local(&mut self, path: &str) -> io::Result<bool> {
+        let had_file = match self.fs.inspect(path) {
+            Ok(Inspect::Present { .. }) => {
+                self.fs.remove(path)?;
+                true
+            }
+            _ => false,
+        };
+        let had_state = self.state.entries.remove(path).is_some();
+        if had_state {
+            self.dirty = true;
+        }
+        Ok(had_file || had_state)
+    }
+
+    /// Re-evaluate all locally tracked non-deleted notes against the current
+    /// policy and remove any note this device is no longer allowed to hold
+    /// (without publishing global tombstones).
+    pub fn prune_unauthorized(&mut self) -> io::Result<Vec<String>> {
+        let paths: Vec<String> = self
+            .state
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.stamp.deleted)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut removed = Vec::new();
+        for p in paths {
+            let aud = self.audience_for_local(&p);
+            if !self.policy.is_device_allowed(&self.device, &aud) && self.revoke_local(&p)? {
+                tracing::info!(
+                    "policy prune: removed local {p} (not in audience for {})",
+                    self.device
+                );
+                removed.push(p);
+            }
+        }
+        Ok(removed)
+    }
+
     /// Apply one event that arrived from the network.
     pub fn on_incoming(&mut self, ev: &NoteEvent) -> io::Result<Applied> {
         self.apply_incoming(ev, None, &[])
@@ -209,6 +345,22 @@ impl AgentCore {
         let mut out = Applied::default();
         if !is_synced_path(&path) {
             tracing::debug!("ignoring event for ignored path {path}");
+            return Ok(out);
+        }
+        if !self.is_event_allowed(ev, src) {
+            let removed = self.revoke_local(&path)?;
+            if removed {
+                tracing::info!(
+                    "narrowed: removed local {path} (no longer in audience for {})",
+                    self.device
+                );
+            } else {
+                tracing::debug!(
+                    "ignoring restricted event for {path} (not in audience for {})",
+                    self.device
+                );
+            }
+            out.changed = removed;
             return Ok(out);
         }
         let look = self.fs.inspect(&path)?;
@@ -316,6 +468,7 @@ impl AgentCore {
                 content: None,
                 conflict: None,
                 blob: Some(BlobInfo::new(*size, self.chunk_size)),
+                audience: None,
             })),
             Inspect::Present { .. } => {
                 let Disk::Present { bytes, .. } = self.fs.read(&local.path)? else {
@@ -327,6 +480,7 @@ impl AgentCore {
                     content: Some(bytes),
                     conflict: None,
                     blob: None,
+                    audience: None,
                 }))
             }
             _ => Ok(Some(NoteEvent {
@@ -335,6 +489,7 @@ impl AgentCore {
                 content: None,
                 conflict: None,
                 blob: None,
+                audience: None,
             })),
         }
     }
@@ -343,7 +498,7 @@ impl AgentCore {
     /// written, or saved as a conflict copy). `false`: the stamp alone is
     /// enough (ignored, or the disk already holds these bytes).
     pub fn needs_bytes(&self, ev: &NoteEvent) -> bool {
-        if !is_synced_path(&ev.stamp.path) {
+        if !is_synced_path(&ev.stamp.path) || !self.is_event_allowed(ev, None) {
             return false;
         }
         let look = match self.fs.inspect(&ev.stamp.path) {
@@ -751,6 +906,7 @@ impl AgentCore {
                 content: None,
                 conflict: None,
                 blob: None,
+                audience: None,
             })),
             (Inspect::Present { sha256, size, .. }, false) if sha256 == st.sha256 => {
                 if size > self.inline_max {
@@ -760,6 +916,7 @@ impl AgentCore {
                         content: None,
                         conflict: None,
                         blob: Some(BlobInfo::new(size, self.chunk_size)),
+                        audience: None,
                     }))
                 } else {
                     let Disk::Present { bytes, .. } = self.fs.read(rel)? else {
@@ -771,6 +928,7 @@ impl AgentCore {
                         content: Some(bytes),
                         conflict: None,
                         blob: None,
+                        audience: None,
                     }))
                 }
             }
@@ -850,6 +1008,9 @@ pub struct AgentOpts {
     /// doorbell config (`VAULT_DOORBELL_*`, `config.env`). The binary sets
     /// `true`. Tests set `false` so the host's config cannot leak into them.
     pub host_doorbell: bool,
+    /// Optional Ontology/ directory for security policy. When `None`, loads
+    /// from `<vault>/Ontology` if present.
+    pub policy_dir: Option<PathBuf>,
 }
 
 /// The agent's network side: session, outgoing blob cache, chunk settings.
@@ -988,7 +1149,7 @@ pub type Shutdown = tokio::sync::watch::Receiver<bool>;
 
 /// Publish events; content above the inline limit goes out as a blob
 /// reference and stays in the outgoing cache for the hub to pull.
-async fn publish_all(link: &Link, evs: &[NoteEvent]) {
+async fn publish_all(link: &Link, core: &AgentCore, evs: &[NoteEvent]) {
     for ev in evs {
         let t = &link.transfer;
         let abs = link.vault.join(&ev.stamp.path);
@@ -1026,12 +1187,20 @@ async fn publish_all(link: &Link, evs: &[NoteEvent]) {
         } else {
             (ev.clone(), String::new())
         };
+        let mut wire = wire;
+        let aud = core.audience_for_local(&ev.stamp.path);
+        if !core.policy.is_universal(&aud) {
+            wire.audience = Some(aud.targets.into_iter().collect());
+        }
         let t0 = std::time::Instant::now();
         match net::publish(&link.session, &wire).await {
             Ok(()) => {
                 link.status.published(now_ms());
                 tracing::info!("{}{note}", published_line(ev));
-                if let Some(ack) = origin_ack(ev, t0.elapsed().as_millis() as u64) {
+                if let Some(mut ack) = origin_ack(ev, t0.elapsed().as_millis() as u64) {
+                    if core.hide_paths_for_event(ev, None) {
+                        ack.path.clear();
+                    }
                     publish_ack(&link.session, &link.device, &ev.stamp.sha256, &ack).await;
                 }
             }
@@ -1103,23 +1272,38 @@ async fn publish_ack(session: &zenoh::Session, device: &str, sha256: &str, ack: 
     }
 }
 
-async fn ack_incoming(link: &Link, ev: &NoteEvent, a: &Applied, duration_ms: u64) {
-    if let Some(ack) = incoming_ack(ev, a, duration_ms) {
+async fn ack_incoming(
+    link: &Link,
+    core: &AgentCore,
+    ev: &NoteEvent,
+    a: &Applied,
+    duration_ms: u64,
+) {
+    if let Some(mut ack) = incoming_ack(ev, a, duration_ms) {
+        if core.hide_paths_for_event(ev, None) {
+            ack.path.clear();
+        }
         publish_ack(&link.session, &link.device, &ev.stamp.sha256, &ack).await;
     }
 }
 
-async fn ack_fail(link: &Link, ev: &NoteEvent, duration_ms: u64, reason: impl std::fmt::Display) {
+async fn ack_fail(
+    link: &Link,
+    core: &AgentCore,
+    ev: &NoteEvent,
+    duration_ms: u64,
+    reason: impl std::fmt::Display,
+) {
     if ev.stamp.sha256.is_empty() {
         return;
     }
     let bytes = ev.size();
-    let ack = TransferAck::fail(
-        ev.stamp.path.clone(),
-        bytes,
-        duration_ms,
-        reason.to_string(),
-    );
+    let path = if core.hide_paths_for_event(ev, None) {
+        String::new()
+    } else {
+        ev.stamp.path.clone()
+    };
+    let ack = TransferAck::fail(path, bytes, duration_ms, reason.to_string());
     publish_ack(&link.session, &link.device, &ev.stamp.sha256, &ack).await;
 }
 
@@ -1212,7 +1396,35 @@ pub async fn catch_up(
     else {
         return Ok(false);
     };
-    let (fetch, republish) = core.plan_catchup(&index.stamps);
+    // Check tracked non-deleted notes that are absent from the hub's filtered
+    // index: distinguish offline narrowing (AccessStatus::Revoked -> remove
+    // locally without global tombstone) from ordinary absence (Absence != deletion).
+    {
+        let hub_paths: HashSet<&str> = index.stamps.iter().map(|s| s.path.as_str()).collect();
+        let missing_local: Vec<(String, String)> = core
+            .state
+            .entries
+            .iter()
+            .filter(|(p, e)| !e.stamp.deleted && !hub_paths.contains(p.as_str()))
+            .map(|(p, e)| (p.clone(), e.stamp.sha256.clone()))
+            .collect();
+        for (p, local_sha) in missing_local {
+            if let Ok(Some(AccessStatus::Revoked)) =
+                net::fetch_access(session, &p, &link.device, &local_sha, timeout).await
+            {
+                if core.revoke_local(&p).map_err(apply_failed)? {
+                    tracing::info!(
+                        "catch-up: removed local {p} (access revoked while offline for {})",
+                        link.device
+                    );
+                }
+            }
+        }
+    }
+    let (mut fetch, republish) = core.plan_catchup(&index.stamps);
+    // Fetch policy TTL files first so newly synced security rules apply before
+    // other notes in the same catch-up pass.
+    fetch.sort_by_key(|p| !policy::is_policy_path(p));
     let (mut applied, mut conflicts, mut fetched, mut failed) = (0usize, 0usize, 0usize, 0usize);
     for (done, p) in fetch.iter().enumerate() {
         core.status.catch_up_progress(done, fetch.len());
@@ -1259,8 +1471,9 @@ pub async fn catch_up(
                             applied += usize::from(a.changed);
                             conflicts += a.conflicts.len();
                             fetched += 1;
-                            ack_incoming(link, &ev, &a, started.elapsed().as_millis() as u64).await;
-                            publish_all(link, &a.publish).await;
+                            ack_incoming(link, core, &ev, &a, started.elapsed().as_millis() as u64)
+                                .await;
+                            publish_all(link, core, &a.publish).await;
                             continue;
                         }
                         None => {
@@ -1268,7 +1481,8 @@ pub async fn catch_up(
                             tracing::warn!(
                                 "catch-up: blob for {p} not fetched: {e}; next pass retries"
                             );
-                            ack_fail(link, &ev, started.elapsed().as_millis() as u64, e).await;
+                            ack_fail(link, core, &ev, started.elapsed().as_millis() as u64, e)
+                                .await;
                             failed += 1;
                             continue;
                         }
@@ -1281,12 +1495,16 @@ pub async fn catch_up(
                     .map_err(apply_failed)?;
                 if a.changed {
                     tracing::info!("catch-up: {}", applied_line(&ev));
+                    if policy::is_policy_path(&ev.stamp.path) {
+                        core.reload_policy();
+                        let _ = core.prune_unauthorized();
+                    }
                 }
                 applied += usize::from(a.changed);
                 conflicts += a.conflicts.len();
                 fetched += 1;
-                ack_incoming(link, &ev, &a, started.elapsed().as_millis() as u64).await;
-                publish_all(link, &a.publish).await;
+                ack_incoming(link, core, &ev, &a, started.elapsed().as_millis() as u64).await;
+                publish_all(link, core, &a.publish).await;
             }
             None => {
                 tracing::warn!("catch-up: hub listed {p} but returned nothing");
@@ -1300,7 +1518,7 @@ pub async fn catch_up(
             out.push(ev);
         }
     }
-    publish_all(link, &out).await;
+    publish_all(link, core, &out).await;
     core.save_if_dirty().inspect_err(|_| {
         st.note_error(CatchUpError::StateNotSaved);
     })?;
@@ -1538,6 +1756,9 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     core.inline_max = opts.transfer.inline_max;
     core.chunk_size = opts.transfer.chunk_size;
     core.seeding = core.state.entries.is_empty();
+    core.policy_dir = opts.policy_dir.clone();
+    core.reload_policy();
+    let shared_policy = Arc::new(std::sync::RwLock::new(core.policy.clone()));
     if let Some(dir) = opts.bisync_marker_dir.clone() {
         tracing::info!("bisync marker dir {}", dir.display());
         core.bisync_active = Box::new(move || {
@@ -1712,14 +1933,36 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     // Our outgoing cache answers chunk queries on its own task, so a long
     // catch-up or fetch in the loop below never stalls a puller.
     let blob_server = {
-        let (cache, names) = (link.cache.clone(), link.cache.clone());
-        blob::serve(
+        let (cache, names, auth_names) =
+            (link.cache.clone(), link.cache.clone(), link.cache.clone());
+        let auth_policy = shared_policy.clone();
+        let auth_vault = vault.clone();
+        blob::serve_with_auth(
             &session,
             blob::Role::Agent(opts.device.clone()),
             move |sha, i, cs| cache.chunk_sized(sha, i, cs),
             move |sha| {
                 let n = names.name(&sha);
                 async move { n }
+            },
+            move |requester, sha| {
+                let auth_names = auth_names.clone();
+                let auth_policy = auth_policy.clone();
+                let auth_vault = auth_vault.clone();
+                async move {
+                    if requester == "hub" {
+                        return true;
+                    }
+                    let Some(rel) = auth_names.name(&sha) else {
+                        return false;
+                    };
+                    let pol = auth_policy.read().expect("agent policy lock").clone();
+                    let head = policy::is_markdown_path(&rel)
+                        .then(|| policy::read_file_head(&auth_vault.join(&rel)).ok())
+                        .flatten();
+                    let aud = pol.effective_audience(&rel, head.as_deref());
+                    pol.is_device_allowed(&requester, &aud)
+                }
             },
         )
         .await?
@@ -1792,9 +2035,10 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
         opts.catchup_interval,
     )
     .await;
+    *shared_policy.write().expect("agent policy lock") = core.policy.clone();
     let b = core.scan()?;
     core.seeding = false;
-    publish_all(&link, &b.publish).await;
+    publish_all(&link, &core, &b.publish).await;
     core.save_if_dirty()?;
     core.status.set_counts(&core.state);
     tracing::info!("initial scan: published {}", b.publish.len());
@@ -1820,6 +2064,15 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 let k = sample.key_expr().as_str().to_string();
                 let bytes = sample.payload().to_bytes();
                 match NoteEvent::decode(&bytes, Some(&k)) {
+                    Ok(ev) if ev.is_blob_ref() && !core.is_event_allowed(&ev, None) => {
+                        if let Ok(true) = core.revoke_local(&ev.stamp.path) {
+                            tracing::info!(
+                                "narrowed: removed local {} (no longer in audience for {})",
+                                ev.stamp.path,
+                                core.device
+                            );
+                        }
+                    }
                     Ok(ev) if ev.is_blob_ref() && core.needs_bytes(&ev) => {
                         let id = format!("{}\n{}", ev.stamp.path, ev.stamp.sha256);
                         if fetching.insert(id.clone()) {
@@ -1869,13 +2122,19 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                                 if a.changed {
                                     core.status.applied(now_ms());
                                     tracing::info!("{}", applied_line(&ev));
+                                    if policy::is_policy_path(&ev.stamp.path) {
+                                        core.reload_policy();
+                                        *shared_policy.write().expect("agent policy lock") =
+                                            core.policy.clone();
+                                        let _ = core.prune_unauthorized();
+                                    }
                                 }
-                                ack_incoming(&link, &ev, &a, t0.elapsed().as_millis() as u64).await;
-                                publish_all(&link, &a.publish).await;
+                                ack_incoming(&link, &core, &ev, &a, t0.elapsed().as_millis() as u64).await;
+                                publish_all(&link, &core, &a.publish).await;
                             }
                             Err(e) => {
                                 tracing::error!("apply {} failed: {e}", ev.stamp.path);
-                                ack_fail(&link, &ev, t0.elapsed().as_millis() as u64, &e).await;
+                                ack_fail(&link, &core, &ev, t0.elapsed().as_millis() as u64, &e).await;
                             }
                         }
                     },
@@ -1900,12 +2159,12 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                                 core.status.applied(now_ms());
                                 tracing::info!("{}", applied_line(&ev));
                             }
-                            ack_incoming(&link, &ev, &a, t0.elapsed().as_millis() as u64).await;
-                            publish_all(&link, &a.publish).await;
+                            ack_incoming(&link, &core, &ev, &a, t0.elapsed().as_millis() as u64).await;
+                            publish_all(&link, &core, &a.publish).await;
                         }
                         Err(e) => {
                             tracing::error!("apply {} failed: {e}", ev.stamp.path);
-                            ack_fail(&link, &ev, t0.elapsed().as_millis() as u64, &e).await;
+                            ack_fail(&link, &core, &ev, t0.elapsed().as_millis() as u64, &e).await;
                         }
                     }
                     f.discard();
@@ -1941,7 +2200,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
             _ = &mut debounce, if !pending.is_empty() => {
                 let batch = std::mem::take(&mut pending);
                 let b = core.local_batch(&batch)?;
-                publish_all(&link, &b.publish).await;
+                publish_all(&link, &core, &b.publish).await;
                 core.save_if_dirty()?;
             }
             _ = catchup_tick.tick() => {
@@ -1961,7 +2220,7 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 if !b.publish.is_empty() {
                     tracing::info!("rescan found {} unpublished local changes", b.publish.len());
                 }
-                publish_all(&link, &b.publish).await;
+                publish_all(&link, &core, &b.publish).await;
                 core.save_if_dirty()?;
             }
             _ = link_tick.tick() => {

@@ -408,10 +408,7 @@ mod tests {
             .iter()
             .map(|n| n["@type"].as_str().unwrap())
             .collect();
-        let agent = types
-            .iter()
-            .position(|t| *t == "CodingAgent")
-            .unwrap();
+        let agent = types.iter().position(|t| *t == "CodingAgent").unwrap();
         let session = types.iter().position(|t| *t == "ZenohSession").unwrap();
         assert!(
             agent < session,
@@ -520,7 +517,8 @@ mod tests {
         assert!(l.nodes[0].get("ready").is_none());
         assert_eq!(l.nodes[0]["approvalMode"], "ApprovalNone");
         assert_eq!(l.nodes[1]["observedAt"], "2026-12-10T16:30:00Z");
-        let doc = json!({"@context": CONTEXT_URL, "schemaVersion": SCHEMA_VERSION, "@graph": l.nodes});
+        let doc =
+            json!({"@context": CONTEXT_URL, "schemaVersion": SCHEMA_VERSION, "@graph": l.nodes});
         vault_doorbell::validate_caps(&doc).unwrap();
 
         // Fresh: kept.

@@ -3642,6 +3642,8 @@ dependencies = [
  "clap",
  "futures-util",
  "notify",
+ "oxrdf",
+ "oxttl",
  "serde",
  "serde_json",
  "sha2",

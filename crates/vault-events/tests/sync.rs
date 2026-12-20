@@ -115,6 +115,7 @@ fn start_hub_connecting(data: &Path, port: u16, connect: Vec<String>) -> Running
         backup_dry_run: true,
         transfer: Default::default(),
         host_doorbell: false,
+        policy_dir: None,
     };
     let task = tokio::spawn(async move {
         hub::run(opts, Some(rx)).await.expect("hub");
@@ -172,6 +173,7 @@ fn start_agent_opts(
         caps_status: true,
         caps_proxy_url: "http://127.0.0.1:1".into(),
         host_doorbell: false,
+        policy_dir: None,
     };
     let task = tokio::spawn(async move {
         agent::run(opts, Some(rx)).await.expect("agent");
