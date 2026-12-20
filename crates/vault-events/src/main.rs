@@ -171,6 +171,10 @@ enum Cmd {
         /// Chunk size (bytes) for blob transfers.
         #[arg(long, env = "VAULT_EVENTS_CHUNK_SIZE", default_value_t = blob::DEFAULT_CHUNK_SIZE)]
         chunk_size: u64,
+        /// Optional Ontology/ directory for Option 1 security policy.
+        /// Default: load `Ontology/instances/*.ttl` from the hub store.
+        #[arg(long)]
+        policy_dir: Option<PathBuf>,
     },
     /// Watch a vault folder, publish local saves, apply incoming events.
     Agent {
@@ -275,6 +279,10 @@ enum Cmd {
         /// Leave AgentSyncStatus and SoftwareInventory out of caps.
         #[arg(long)]
         no_caps_status: bool,
+        /// Optional Ontology/ directory for Option 1 security policy.
+        /// Default: `<vault>/Ontology` when present.
+        #[arg(long)]
+        policy_dir: Option<PathBuf>,
     },
     /// Print one caps v3 document for vault search, after a live probe. Exits.
     Caps {
@@ -557,6 +565,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             backup_dry_run,
             inline_max,
             chunk_size,
+            policy_dir,
         } => {
             let opts = hub::HubOpts {
                 data_dir: data_dir.unwrap_or_else(|| default_share().join("hub")),
@@ -568,6 +577,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 backup_dry_run,
                 transfer: transfer_opts(inline_max, chunk_size),
                 host_doorbell: true,
+                policy_dir,
             };
             hub::run(opts, None).await
         }
@@ -602,6 +612,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             caps_fragment_live_secs,
             caps_proxy_url,
             no_caps_status,
+            policy_dir,
         } => {
             if !claims::valid_writer_name(&program) {
                 return Err(format!("--program {program:?}: use [A-Za-z0-9._-], max 32").into());
@@ -663,6 +674,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 caps_status: !no_caps_status,
                 caps_proxy_url,
                 host_doorbell: true,
+                policy_dir,
             };
             agent::run(opts, None).await
         }

@@ -1131,18 +1131,53 @@ where
     N: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Option<String>> + Send,
 {
+    serve_with_auth(session, role, lookup, name, |_, _| async { true }).await
+}
+
+/// Like [`serve`], but calls `allow(requester, sha256)` before answering any
+/// chunk query. Unauthorized peers receive no reply.
+pub async fn serve_with_auth<F, N, Fut, A, AFut>(
+    session: &Session,
+    role: Role,
+    lookup: F,
+    name: N,
+    allow: A,
+) -> Result<BlobServer, zenoh::Error>
+where
+    F: Fn(&str, u64, u64) -> Option<(Vec<u8>, u64)> + Send + Sync + 'static,
+    N: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<String>> + Send,
+    A: Fn(String, String) -> AFut + Send + Sync + 'static,
+    AFut: std::future::Future<Output = bool> + Send,
+{
     let q = session.declare_queryable(BLOB_WILDCARD).await?;
     let lookup = Arc::new(lookup);
     let name = Arc::new(name);
     let role = Arc::new(role);
+    let allow = Arc::new(allow);
     let log = Arc::new(Mutex::new(ServeLog::default()));
     let task = {
         let log = log.clone();
         tokio::spawn(async move {
             while let Ok(query) = q.recv_async().await {
-                let (lookup, role, name, log) =
-                    (lookup.clone(), role.clone(), name.clone(), log.clone());
+                let (lookup, role, name, allow, log) = (
+                    lookup.clone(),
+                    role.clone(),
+                    name.clone(),
+                    allow.clone(),
+                    log.clone(),
+                );
                 tokio::spawn(async move {
+                    if !role.answers(query.parameters().get("src")) {
+                        return;
+                    }
+                    let Some((sha, _)) = parse_blob_key(query.key_expr().as_str()) else {
+                        return;
+                    };
+                    let to = crate::net::requester(&query);
+                    if !allow(to, sha).await {
+                        return;
+                    }
                     let Some(s) = answer(&query, &role, |sh, i, cs| lookup(sh, i, cs)).await else {
                         return;
                     };

@@ -190,10 +190,7 @@ pub fn chat_provider_iri(device: &str) -> String {
 /// Caps v3 document. No `CodeSkill`, no `codeRoot`, no `maxTokensSuggest`, no nulls.
 pub fn vault_caps_document(identity: &VaultCapsIdentity, live: &VaultCapsLive) -> Value {
     let mut provider = Map::new();
-    provider.insert(
-        "@id".into(),
-        json!(chat_provider_iri(&identity.device)),
-    );
+    provider.insert("@id".into(), json!(chat_provider_iri(&identity.device)));
     provider.insert("@type".into(), json!("ChatProvider"));
     provider.insert("label".into(), json!(identity.label));
     provider.insert("comment".into(), json!(provider_comment(identity, live)));

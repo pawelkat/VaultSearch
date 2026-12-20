@@ -19,6 +19,10 @@ pub const INDEX_KEY: &str = "vault/hub/index";
 pub const HISTORY_PREFIX: &str = "vault/hub/history";
 /// Wildcard the hub declares for history queries.
 pub const HISTORY_WILDCARD: &str = "vault/hub/history/**";
+/// Prefix of the hub's per-path access-check queryable (offline narrowing).
+pub const ACCESS_PREFIX: &str = "vault/hub/access";
+/// Wildcard the hub declares for access-check queries.
+pub const ACCESS_WILDCARD: &str = "vault/hub/access/**";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathError {
@@ -149,6 +153,21 @@ pub fn path_to_history_key(path: &str) -> Result<String, PathError> {
 pub fn history_key_to_path(key: &str) -> Result<String, PathError> {
     let rest = key
         .strip_prefix(HISTORY_PREFIX)
+        .filter(|r| r.starts_with('/'))
+        .ok_or(PathError::NotANoteKey)?;
+    key_to_path(&format!("{NOTES_PREFIX}{rest}"))
+}
+
+/// `Daily/a #1.md` -> `vault/hub/access/Daily/a %231.md`.
+pub fn path_to_access_key(path: &str) -> Result<String, PathError> {
+    let k = path_to_key(path)?;
+    Ok(format!("{ACCESS_PREFIX}{}", &k[NOTES_PREFIX.len()..]))
+}
+
+/// Inverse of [`path_to_access_key`].
+pub fn access_key_to_path(key: &str) -> Result<String, PathError> {
+    let rest = key
+        .strip_prefix(ACCESS_PREFIX)
         .filter(|r| r.starts_with('/'))
         .ok_or(PathError::NotANoteKey)?;
     key_to_path(&format!("{NOTES_PREFIX}{rest}"))
