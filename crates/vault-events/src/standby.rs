@@ -1007,6 +1007,101 @@ pub async fn primary_token_live(session: &Session, timeout: Duration) -> bool {
     false
 }
 
+/// Check whether any remote `vault/hub/presence` liveliness token is currently live.
+pub async fn hub_presence_token_live(session: &Session, timeout: Duration) -> bool {
+    let Ok(replies) = session
+        .liveliness()
+        .get(crate::presence::HUB_PRESENCE_KEY)
+        .timeout(timeout)
+        .await
+    else {
+        return false;
+    };
+    while let Ok(reply) = replies.recv_async().await {
+        if reply.result().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pull all winning writes, deletes (tombstones), blobs, history, and acks
+/// from every reachable standby hub on `vault/hub/replica/*`.
+///
+/// Returns `(reconciled_any, had_active_standby, total_stored, total_failed)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_primary_from_standbys(
+    session: &Session,
+    local_name: &str,
+    store: &Arc<Mutex<HubStore>>,
+    history: &History,
+    audiences: &Arc<Mutex<HubAudiences>>,
+    acks: &Arc<Mutex<AckStore>>,
+    policy_dir: Option<&PathBuf>,
+    partial_dir: &Path,
+    transfer: &TransferOpts,
+    query_timeout: Duration,
+) -> Result<(bool, bool, usize, usize), BoxError> {
+    let replicas = discover_replicas(session, query_timeout).await?;
+    let standbys: Vec<ReplicaStatus> = replicas
+        .into_iter()
+        .filter(|r| r.role == HubRole::Standby.as_str() && r.hub != local_name)
+        .collect();
+    if standbys.is_empty() {
+        return Ok((false, false, 0, 0));
+    }
+
+    let mut had_active = false;
+    let mut total_stored = 0usize;
+    let mut total_failed = 0usize;
+
+    for sb in &standbys {
+        if sb.serving || sb.state == StandbyState::Active.as_str() {
+            had_active = true;
+        }
+        tracing::info!(
+            "primary {local_name}: reconciling from standby {} (state={}, serving={}, entries={}, failover_paths={})",
+            sb.hub,
+            sb.state,
+            sb.serving,
+            sb.entry_count,
+            sb.failover_paths.len()
+        );
+        let sum = replicate_stamps(
+            session,
+            local_name,
+            &sb.hub,
+            &sb.stamps,
+            true,
+            store,
+            history,
+            audiences,
+            acks,
+            policy_dir,
+            partial_dir,
+            transfer,
+            query_timeout,
+            Some(crate::event::cause::STANDBY_RECONCILE),
+        )
+        .await;
+        tracing::info!(
+            "primary {local_name}: reconcile from {} done: listed={}, needed={}, stored={}, failed={}, blobs={}, history={}, acks={}",
+            sb.hub,
+            sum.listed,
+            sum.needed,
+            sum.stored,
+            sum.failed,
+            sum.blobs_pulled,
+            sum.history_merged,
+            sum.acks_merged
+        );
+        total_stored += sum.stored;
+        total_failed += sum.failed;
+    }
+
+    Ok((true, had_active, total_stored, total_failed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

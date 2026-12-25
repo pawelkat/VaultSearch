@@ -170,6 +170,9 @@ enum Cmd {
         /// Max age in seconds of last replication pass when not mirroring (default 600).
         #[arg(long, default_value_t = 600)]
         stale_limit_secs: u64,
+        /// Bounded seconds primary waits at startup to reconcile from a standby (default 60).
+        #[arg(long, default_value_t = 60)]
+        reconcile_wait_secs: u64,
         /// vault-rclone config.env; enables `vault-rclone backup` after
         /// stored changes. Off unless given.
         #[arg(long)]
@@ -617,6 +620,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             promote_grace_secs,
             promote_cooldown_secs,
             stale_limit_secs,
+            reconcile_wait_secs,
             backup_config,
             backup_interval,
             backup_dry_run,
@@ -632,6 +636,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 promote_grace: Duration::from_secs(promote_grace_secs),
                 promote_cooldown: Duration::from_secs(promote_cooldown_secs),
                 stale_limit: Duration::from_secs(stale_limit_secs),
+                reconcile_wait: Duration::from_secs(reconcile_wait_secs),
                 ..Default::default()
             };
             let opts = hub::HubOpts {

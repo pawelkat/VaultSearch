@@ -538,11 +538,11 @@ pub async fn run(
     };
 
     let initial_state = match opts.role {
-        HubRole::Primary => "serving",
+        HubRole::Primary => "reconciling",
         HubRole::Standby => StandbyState::Bootstrap.as_str(),
     };
     let meta = Arc::new(Mutex::new({
-        let mut m = ReplicaMeta::new(opts.role, initial_state, opts.role == HubRole::Primary);
+        let mut m = ReplicaMeta::new(opts.role, initial_state, false);
         m.policy_loaded = initial_policy_loaded;
         m.policy_files = initial_policy_files;
         m
@@ -628,9 +628,83 @@ pub async fn run(
             }
         };
 
-    // Primary declares vault/hub/primary so standby watches it for promotion/demotion.
-    let _primary_token = if opts.role == HubRole::Primary {
-        match session
+    let partial_dir = opts.data_dir.join("partial");
+
+    // Phase 3: Primary reconciles from any reachable standby BEFORE declaring
+    // vault/hub/primary, hub queryables, or vault/hub/presence.
+    let mut standby_reconciled = false;
+    let (_primary_token, mut serving): (
+        Option<zenoh::liveliness::LivelinessToken>,
+        Option<HubServing>,
+    ) = if opts.role == HubRole::Primary {
+        let mut had_active_standby = false;
+        if !opts.connect.is_empty() && !opts.standby.reconcile_wait.is_zero() {
+            // Wait briefly for outbound router link(s) to establish before probing.
+            let link_deadline =
+                Instant::now() + opts.standby.reconcile_wait.min(Duration::from_secs(5));
+            while net::router_count(&session).await == 0 && Instant::now() < link_deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        let probe_timeout = if opts.connect.is_empty() {
+            opts.standby.query_timeout.min(Duration::from_millis(250))
+        } else {
+            opts.standby.query_timeout
+        };
+        let deadline = Instant::now() + opts.standby.reconcile_wait;
+        loop {
+            match standby::reconcile_primary_from_standbys(
+                &session,
+                &opts.name,
+                &store,
+                &history,
+                &audiences,
+                &acks,
+                opts.policy_dir.as_ref(),
+                &partial_dir,
+                &opts.transfer,
+                probe_timeout,
+            )
+            .await
+            {
+                Ok((true, active, _stored, failed)) => {
+                    had_active_standby = active;
+                    standby_reconciled = failed == 0;
+                    tracing::info!(
+                        "primary {}: startup standby reconciliation finished (standbyReconciled={standby_reconciled}, active_standby={active})",
+                        opts.name
+                    );
+                    break;
+                }
+                Ok((false, _, _, _)) => {
+                    // Only keep waiting if an Active standby presence token is live
+                    // on the network and we still have budget.
+                    let presence_live = !opts.connect.is_empty()
+                        && Instant::now() < deadline
+                        && standby::hub_presence_token_live(&session, Duration::from_millis(400))
+                            .await;
+                    if presence_live {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    if !opts.connect.is_empty() {
+                        tracing::warn!(
+                            "primary {}: standby not reconciled (no standby answered); will reconcile when standby appears",
+                            opts.name
+                        );
+                    }
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("primary {}: startup reconcile error: {e}", opts.name);
+                    break;
+                }
+            }
+        }
+
+        // Declare vault/hub/primary so an Active standby transitions to Demoting.
+        let primary_tok = match session
             .liveliness()
             .declare_token(presence::HUB_PRIMARY_KEY)
             .await
@@ -640,30 +714,54 @@ pub async fn run(
                 tracing::warn!("primary liveliness token not declared: {e}");
                 None
             }
-        }
-    } else {
-        None
-    };
+        };
 
-    // Serving queryables + vault/hub/presence: Primary starts serving right
-    // away (Phase 3 adds startup reconciliation first); Standby starts passive
-    // and promotes to Active only when primary is absent for promote_grace.
-    let mut serving: Option<HubServing> = if opts.role == HubRole::Primary {
-        Some(
-            HubServing::start(
+        // Wait for an Active standby to undeclare its vault/hub/presence token,
+        // then run one final delta reconcile so zero writes are lost during demote.
+        if had_active_standby
+            || (!opts.connect.is_empty()
+                && standby::hub_presence_token_live(&session, Duration::from_millis(300)).await)
+        {
+            let demote_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < demote_deadline
+                && standby::hub_presence_token_live(&session, Duration::from_millis(250)).await
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = standby::reconcile_primary_from_standbys(
                 &session,
-                opts.name.clone(),
-                hub_build.clone(),
-                store.clone(),
-                history.clone(),
-                audiences.clone(),
-                acks.clone(),
-                registry.clone(),
+                &opts.name,
+                &store,
+                &history,
+                &audiences,
+                &acks,
+                opts.policy_dir.as_ref(),
+                &partial_dir,
+                &opts.transfer,
+                probe_timeout,
             )
-            .await?,
+            .await;
+        }
+
+        let srv = HubServing::start(
+            &session,
+            opts.name.clone(),
+            hub_build.clone(),
+            store.clone(),
+            history.clone(),
+            audiences.clone(),
+            acks.clone(),
+            registry.clone(),
         )
+        .await?;
+        {
+            let mut m = meta.lock().await;
+            m.state = "serving".to_string();
+            m.serving = true;
+        }
+        (primary_tok, Some(srv))
     } else {
-        None
+        (None, None)
     };
 
     // Standby watches both vault/hub/primary and vault/hub/presence tokens.
@@ -703,7 +801,6 @@ pub async fn run(
         }
     };
 
-    let partial_dir = opts.data_dir.join("partial");
     let (pulled_tx, mut pulled_rx) = mpsc::unbounded_channel::<(String, Option<NoteEvent>)>();
     let mut pulling: HashSet<String> = HashSet::new();
     tracing::info!(
@@ -716,6 +813,10 @@ pub async fn run(
 
     let mut backup_due: Option<Instant> = None;
     let mut backup_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut primary_reconcile_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + opts.standby.replication_interval,
+        opts.standby.replication_interval,
+    );
 
     // Standby state machine & timers (Phases 1-2).
     let mut standby_state = StandbyState::Bootstrap;
@@ -764,7 +865,7 @@ pub async fn run(
                                 short(&sha), ev.stamp.path, ev.stamp.version, ev.stamp.origin,
                                 info.size, info.chunks, info.chunk_size
                             );
-                            let src = ZenohSource::for_hub(session.clone(), &opts.transfer, &ev.stamp.origin, &opts.name);
+                            let src = ZenohSource::for_hub(session.clone(), &opts.transfer, &ev.stamp.origin, "hub");
                             let (tx, dir, topts) = (pulled_tx.clone(), partial_dir.clone(), opts.transfer.clone());
                             tokio::spawn(async move {
                                 let res = blob::fetch_file(&src, &dir, &sha, &info, &topts).await;
@@ -1248,6 +1349,30 @@ pub async fn run(
                             opts.standby.replication_interval
                         };
                         next_replication = Some(tokio::time::Instant::now() + delay);
+                    }
+                }
+            }
+            _ = primary_reconcile_tick.tick(), if opts.role == HubRole::Primary && !opts.connect.is_empty() => {
+                if !standby_reconciled {
+                    if let Ok((true, _, _, failed)) = standby::reconcile_primary_from_standbys(
+                        &session,
+                        &opts.name,
+                        &store,
+                        &history,
+                        &audiences,
+                        &acks,
+                        opts.policy_dir.as_ref(),
+                        &partial_dir,
+                        &opts.transfer,
+                        opts.standby.query_timeout,
+                    )
+                    .await
+                    {
+                        standby_reconciled = failed == 0;
+                        tracing::info!(
+                            "primary {}: deferred standby reconcile done (standbyReconciled={standby_reconciled})",
+                            opts.name
+                        );
                     }
                 }
             }
