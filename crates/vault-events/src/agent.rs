@@ -790,68 +790,97 @@ impl AgentCore {
         self.batch(&all, true)
     }
 
-    /// Given the hub's stamps: which paths to fetch (hub newer or unknown
-    /// here) and which local states to (re)publish.
+    /// Given the hub's stamps: paths to fetch, local states to republish,
+    /// foreign-origin live states to safely relay, and skipped local > hub
+    /// divergences.
     ///
-    /// A state is sent again only if the hub lacks it (or holds an older
-    /// one) **and** this device is responsible for it:
-    ///
-    /// - it was made here (`origin` is this device), or
-    /// - the file on disk no longer matches what we recorded (a local edit
-    ///   the watcher missed; [`Self::republish`] turns it into a new event
-    ///   from this device).
-    ///
-    /// Another device's state (its edits, its deletes, its conflict copies)
-    /// is never relayed: that device republishes it itself on its own
-    /// catch-up. A tombstone the hub never had is not sent either (nothing
-    /// to delete there). A hub entry newer than ours (e.g. a tombstone) is
-    /// fetched and applied, never overwritten.
-    pub fn plan_catchup(&self, hub: &[Stamp]) -> (Vec<String>, Vec<String>) {
+    /// - Own states (`origin == self.device`) are republished when the hub
+    ///   lacks them or holds an older state (except an own tombstone for a
+    ///   path the hub never had).
+    /// - Files that changed on disk since we recorded them are queued for
+    ///   republish even when `state == hub` (P3), so external edits converge
+    ///   in the same catch-up pass through [`Self::republish`] -> [`Self::on_local`].
+    /// - Foreign-origin live states are safely relayed (P0) ONLY when the hub
+    ///   already holds an older **live** version of the same path
+    ///   (`h != None && !h.deleted && !e.stamp.deleted && e.stamp.beats(h)`).
+    /// - Anti-resurrection invariant: foreign states with `h == None`,
+    ///   `h.deleted`, or `e.stamp.deleted` are NEVER relayed; each such
+    ///   skipped `local > hub` divergence is logged at WARN and recorded in
+    ///   `plan.skipped` (P2).
+    pub fn plan_catchup_full(&self, hub: &[Stamp]) -> CatchupPlan {
         let hub_map: BTreeMap<&str, &Stamp> = hub.iter().map(|s| (s.path.as_str(), s)).collect();
-        let mut fetch = Vec::new();
+        let mut plan = CatchupPlan::default();
         for s in hub {
             if !is_synced_path(&s.path) {
                 continue;
             }
             match self.state.stamp(&s.path) {
-                None => fetch.push(s.path.clone()),
-                Some(mine) if s.beats(mine) => fetch.push(s.path.clone()),
+                None => plan.fetch.push(s.path.clone()),
+                Some(mine) if s.beats(mine) => plan.fetch.push(s.path.clone()),
                 _ => {}
             }
         }
-        let mut republish = Vec::new();
         for (p, e) in &self.state.entries {
             // Paths tracked before a filter change (rclone conflict files)
             // are never sent again.
             if !is_synced_path(p) {
                 continue;
             }
-            let hub_has = hub_map.get(p.as_str());
+            let hub_has = hub_map.get(p.as_str()).copied();
+            let hub_newer = hub_has.is_some_and(|h| h.beats(&e.stamp));
+            if hub_newer {
+                continue;
+            }
             let hub_older = match hub_has {
                 None => true,
                 Some(h) => e.stamp.beats(h),
             };
+            if self.changed_on_disk(p) {
+                plan.republish.push(p.clone());
+                continue;
+            }
             if !hub_older {
                 continue;
             }
-            if self.changed_on_disk(p) {
-                republish.push(p.clone());
-                continue;
-            }
             if e.stamp.origin != self.device {
-                tracing::debug!(
-                    "catch-up: not relaying {p} v{} from {} (that device republishes its own states)",
+                if let Some(h) = hub_has {
+                    if !h.deleted && !e.stamp.deleted {
+                        plan.relay.push(p.clone());
+                        continue;
+                    }
+                }
+                let reason = match (hub_has, e.stamp.deleted) {
+                    (_, true) => "foreign-tombstone",
+                    (None, false) => "hub-missing-foreign-origin",
+                    (Some(h), false) if h.deleted => "hub-tombstone-foreign-origin",
+                    _ => "foreign-origin",
+                };
+                tracing::warn!(
+                    "catch-up: skipping divergence for {p} v{} from {} ({reason})",
                     e.stamp.version,
                     e.stamp.origin
                 );
+                plan.skipped.push(SkippedDivergence {
+                    path: p.clone(),
+                    origin: e.stamp.origin.clone(),
+                    version: e.stamp.version,
+                    reason,
+                });
                 continue;
             }
             if e.stamp.deleted && hub_has.is_none() {
                 continue;
             }
-            republish.push(p.clone());
+            plan.republish.push(p.clone());
         }
-        (fetch, republish)
+        plan
+    }
+
+    /// Backwards-compatible wrapper returning `(fetch, republish)` (own and
+    /// disk-changed states; foreign relays are in [`Self::plan_catchup_full`]).
+    pub fn plan_catchup(&self, hub: &[Stamp]) -> (Vec<String>, Vec<String>) {
+        let plan = self.plan_catchup_full(hub);
+        (plan.fetch, plan.republish)
     }
 
     /// Does the disk differ from the state recorded for `rel` (cheap stat
@@ -935,6 +964,109 @@ impl AgentCore {
             (Inspect::Skipped(_), _) => Ok(None),
             _ => self.on_local(rel),
         }
+    }
+
+    /// Rebuild a foreign-origin live event for safe descendant relay (P0).
+    ///
+    /// Preserves the original `origin` and `writer` and sets
+    /// `cause = "catchup-relay"`. Never relays tombstones (returns `Ok(None)`).
+    /// If the file on disk no longer matches the recorded state, treats it as
+    /// a local change via [`Self::on_local`].
+    pub fn relay(&mut self, rel: &str) -> io::Result<Option<NoteEvent>> {
+        if !is_synced_path(rel) {
+            return Ok(None);
+        }
+        let Some(mut st) = self.state.stamp(rel).cloned() else {
+            return Ok(None);
+        };
+        if st.deleted {
+            return Ok(None);
+        }
+        if st.origin == self.device {
+            return self.republish(rel);
+        }
+        st.cause = Some(cause::CATCHUP_RELAY.to_string());
+        match self.fs.inspect(rel)? {
+            Inspect::Present { sha256, size, .. } if sha256 == st.sha256 => {
+                if size > self.inline_max {
+                    Ok(Some(NoteEvent {
+                        format: crate::event::FORMAT_VERSION,
+                        stamp: st,
+                        content: None,
+                        conflict: None,
+                        blob: Some(BlobInfo::new(size, self.chunk_size)),
+                        audience: None,
+                    }))
+                } else {
+                    let Disk::Present { bytes, .. } = self.fs.read(rel)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(NoteEvent {
+                        format: crate::event::FORMAT_VERSION,
+                        stamp: st,
+                        content: Some(bytes),
+                        conflict: None,
+                        blob: None,
+                        audience: None,
+                    }))
+                }
+            }
+            Inspect::Skipped(_) => Ok(None),
+            _ => self.on_local(rel),
+        }
+    }
+}
+
+/// A local > hub state skipped during catch-up (e.g. blocked by anti-resurrection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedDivergence {
+    pub path: String,
+    pub origin: String,
+    pub version: u64,
+    pub reason: &'static str,
+}
+
+/// Result of planning a catch-up pass against the hub's index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatchupPlan {
+    pub fetch: Vec<String>,
+    pub republish: Vec<String>,
+    pub relay: Vec<String>,
+    pub skipped: Vec<SkippedDivergence>,
+}
+
+/// Tracks connected Zenoh router IDs so any newly connected or reconnected
+/// router (`0 -> >0` or `2 -> 1 -> 2`) triggers a debounced catch-up.
+#[derive(Debug, Default)]
+pub struct RouterSetTracker {
+    known: BTreeSet<String>,
+}
+
+/// Difference observed on one `link_tick` poll of connected router ZIDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterSetDiff {
+    pub added: Vec<String>,
+    pub all_lost: bool,
+}
+
+impl RouterSetTracker {
+    pub fn new(initial: BTreeSet<String>) -> Self {
+        Self { known: initial }
+    }
+
+    pub fn len(&self) -> usize {
+        self.known.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    pub fn update(&mut self, current: BTreeSet<String>) -> RouterSetDiff {
+        let added: Vec<String> = current.difference(&self.known).cloned().collect();
+        let all_lost = current.is_empty() && !self.known.is_empty();
+        self.known = current;
+        RouterSetDiff { added, all_lost }
     }
 }
 
@@ -1390,6 +1522,21 @@ pub async fn catch_up(
         st.note_error(CatchUpError::ApplyFailed);
         e
     };
+    // P3: lightweight stat-only scan before catch-up (skipped during initial
+    // seeding so a fresh device fetches/adopts hub state before scanning).
+    if !core.seeding {
+        let pre = core.scan().map_err(apply_failed)?;
+        if !pre.publish.is_empty() {
+            tracing::info!(
+                "pre-catch-up scan found {} local change(s)",
+                pre.publish.len()
+            );
+            publish_all(link, core, &pre.publish).await;
+            core.save_if_dirty().inspect_err(|_| {
+                st.note_error(CatchUpError::StateNotSaved);
+            })?;
+        }
+    }
     let Some(index) = net::fetch_index(session, &link.device, timeout)
         .await
         .map_err(unreadable)?
@@ -1421,7 +1568,14 @@ pub async fn catch_up(
             }
         }
     }
-    let (mut fetch, republish) = core.plan_catchup(&index.stamps);
+    let plan = core.plan_catchup_full(&index.stamps);
+    let mut fetch = plan.fetch;
+    let republish = plan.republish;
+    let relay = plan.relay;
+    let skipped_divergence = plan.skipped.len();
+    if skipped_divergence > 0 {
+        tracing::warn!("catch-up: {skipped_divergence} local > hub divergence(s) skipped");
+    }
     // Fetch policy TTL files first so newly synced security rules apply before
     // other notes in the same catch-up pass.
     fetch.sort_by_key(|p| !policy::is_policy_path(p));
@@ -1518,19 +1672,31 @@ pub async fn catch_up(
             out.push(ev);
         }
     }
+    let repub_count = out.len();
+    let mut relayed = 0usize;
+    for p in &relay {
+        if let Some(ev) = core.relay(p)? {
+            out.push(ev);
+            relayed += 1;
+        }
+    }
     publish_all(link, core, &out).await;
     core.save_if_dirty().inspect_err(|_| {
         st.note_error(CatchUpError::StateNotSaved);
     })?;
+    core.status
+        .set_skipped_divergence(skipped_divergence as u64);
     core.status.catch_up_finished(failed, now_ms());
     core.status.set_counts(&core.state);
     tracing::info!(
-        "{} (hub {}, applied {}, conflicts {}, republished {})",
+        "{} (hub {}, applied {}, conflicts {}, republished {}, relayed {}, skipped_divergence {})",
         catchup_summary(index.stamps.len(), fetched, failed, t0.elapsed()),
         index.hub,
         applied,
         conflicts,
-        out.len()
+        repub_count,
+        relayed,
+        skipped_divergence
     );
     Ok(true)
 }
@@ -2049,9 +2215,12 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     let mut rescan_tick = tokio::time::interval(opts.rescan_interval);
     rescan_tick.tick().await;
     let mut link_tick = tokio::time::interval(Duration::from_secs(5));
-    tracing::debug!("counting routers");
-    let mut routers = net::router_count(&session).await;
-    tracing::debug!("entering event loop ({routers} router links)");
+    tracing::debug!("listing connected routers");
+    let mut router_tracker = RouterSetTracker::new(net::router_zids(&session).await);
+    tracing::debug!(
+        "entering event loop ({} router links)",
+        router_tracker.len()
+    );
     let mut retry_at = retry_wait.map(|d| tokio::time::Instant::now() + d);
     let mut debounce_hub_at: Option<tokio::time::Instant> = None;
 
@@ -2224,23 +2393,19 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 core.save_if_dirty()?;
             }
             _ = link_tick.tick() => {
-                let n = net::router_count(&session).await;
-                if n > 0 && routers == 0 {
-                    tracing::info!("hub link up; catching up");
-                    let (f, w) = catch_up_or_schedule(
-                        &mut core,
-                        &link,
-                        opts.query_timeout,
-                        catchup_failures,
-                        opts.catchup_interval,
-                    )
-                    .await;
-                    catchup_failures = f;
-                    retry_at = w.map(|d| tokio::time::Instant::now() + d);
-                } else if n == 0 && routers > 0 {
+                let current = net::router_zids(&session).await;
+                let diff = router_tracker.update(current);
+                if !diff.added.is_empty() {
+                    tracing::info!(
+                        "router link up ({} added, {} total); scheduling catch-up in {}s",
+                        diff.added.len(),
+                        router_tracker.len(),
+                        opts.catchup_debounce.as_secs()
+                    );
+                    debounce_hub_at = Some(tokio::time::Instant::now() + opts.catchup_debounce);
+                } else if diff.all_lost {
                     tracing::warn!("hub link down; local changes are kept and republished on reconnect");
                 }
-                routers = n;
             }
             s = hub_sub.recv_async() => {
                 let Ok(sample) = s else { continue };
@@ -2440,17 +2605,17 @@ mod tests {
         assert!(f.is_empty() && r.is_empty());
     }
 
-    /// TowerX case: states this device only received (another device's
-    /// edit, delete or conflict copy) are not relayed when the hub lacks
-    /// them; a local edit of such a file is published as our own.
+    /// P0 + P2: safe descendant relay passes a newer foreign live state when
+    /// the hub already holds an older live version, while keeping all three
+    /// anti-resurrection blocks (h == None, h.deleted, foreign tombstone) and
+    /// counting skipped divergences.
     #[test]
-    fn catchup_never_relays_other_devices_states() {
+    fn catchup_safe_descendant_relay_and_anti_resurrection() {
         let a = tempfile::tempdir().unwrap();
         let mut c = core(a.path(), "towerx");
-        // Received from s24: endpoints v3 (the hub only has v2), a conflict
-        // copy the hub never stored, and box's delete of a test note.
+        // 1. Live foreign descendant of an older live hub version -> RELAYED (P0).
         let ep2 = NoteEvent::put("app/endpoints.json", b"v2".to_vec(), "s24", 2, None, 10);
-        let ep3 = NoteEvent::put(
+        let mut ep3 = NoteEvent::put(
             "app/endpoints.json",
             b"v3".to_vec(),
             "s24",
@@ -2458,6 +2623,9 @@ mod tests {
             Some(ep2.stamp.sha256.clone()),
             20,
         );
+        ep3.stamp.writer = Some("s24/vaulthome".to_string());
+        ep3.stamp.cause = Some(cause::LOCAL_EDIT.to_string());
+        // 2. Foreign live state with h == None (unknown/purged on hub) -> BLOCKED.
         let copy = NoteEvent::put(
             "Daily/p (conflict nitro5 2026-11-18).jpg",
             b"jpg".to_vec(),
@@ -2466,6 +2634,7 @@ mod tests {
             None,
             30,
         );
+        // 3. Foreign tombstone -> BLOCKED even if hub has older live entry.
         let t1 = NoteEvent::put("Notes/zz test.md", b"t".to_vec(), "box", 2, None, 40);
         let t3 = NoteEvent::delete(
             "Notes/zz test.md",
@@ -2474,29 +2643,115 @@ mod tests {
             Some(t1.stamp.sha256.clone()),
             50,
         );
-        for ev in [&ep3, &copy, &t1, &t3] {
+        // 4. Foreign live state beating a hub tombstone (h.deleted) -> BLOCKED.
+        let h_del = NoteEvent::delete("Notes/purged.md", "box", 1, None, 10);
+        let f_live = NoteEvent::put("Notes/purged.md", b"back".to_vec(), "s24", 2, None, 60);
+
+        for ev in [&ep3, &copy, &t1, &t3, &f_live] {
             c.on_incoming(ev).unwrap();
         }
         assert!(c
             .fs
             .stat("Daily/p (conflict nitro5 2026-11-18).jpg")
             .is_some());
-        let hub = vec![ep2.stamp.clone()];
-        let (fetch, republish) = c.plan_catchup(&hub);
-        assert!(fetch.is_empty());
-        assert!(republish.is_empty(), "relayed {republish:?}");
+        let hub = vec![ep2.stamp.clone(), t1.stamp.clone(), h_del.stamp.clone()];
+        let plan = c.plan_catchup_full(&hub);
+        assert!(plan.fetch.is_empty());
+        assert!(
+            plan.republish.is_empty(),
+            "unexpected republish: {:?}",
+            plan.republish
+        );
+        assert_eq!(plan.relay, vec!["app/endpoints.json".to_string()]);
+        // All 3 blocked foreign divergences are counted in plan.skipped (P2).
+        assert_eq!(plan.skipped.len(), 3, "skipped: {:?}", plan.skipped);
+        let reasons: BTreeMap<&str, &str> = plan
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason))
+            .collect();
+        assert_eq!(
+            reasons.get("Daily/p (conflict nitro5 2026-11-18).jpg"),
+            Some(&"hub-missing-foreign-origin")
+        );
+        assert_eq!(reasons.get("Notes/zz test.md"), Some(&"foreign-tombstone"));
+        assert_eq!(
+            reasons.get("Notes/purged.md"),
+            Some(&"hub-tombstone-foreign-origin")
+        );
+
+        // relay() preserves original origin and writer, sets cause = catchup-relay.
+        let relayed = c.relay("app/endpoints.json").unwrap().unwrap();
+        assert_eq!(relayed.stamp.origin, "s24");
+        assert_eq!(relayed.stamp.writer.as_deref(), Some("s24/vaulthome"));
+        assert_eq!(relayed.stamp.cause.as_deref(), Some(cause::CATCHUP_RELAY));
+        assert_eq!(relayed.stamp.version, 3);
+        assert_eq!(relayed.content.as_deref(), Some(b"v3".as_slice()));
+
+        // republish() still refuses unchanged foreign states, and relay() refuses tombstones.
         assert_eq!(c.republish("app/endpoints.json").unwrap(), None);
         assert_eq!(c.republish("Notes/zz test.md").unwrap(), None);
+        assert_eq!(c.relay("Notes/zz test.md").unwrap(), None);
+
         // Edited here since: that is ours to publish, as a new version.
         std::thread::sleep(Duration::from_millis(5));
         c.fs.write_atomic("app/endpoints.json", b"towerx edit")
             .unwrap();
-        let (_, republish) = c.plan_catchup(&hub);
-        assert_eq!(republish, vec!["app/endpoints.json".to_string()]);
+        let plan2 = c.plan_catchup_full(&hub);
+        assert_eq!(plan2.republish, vec!["app/endpoints.json".to_string()]);
+        assert!(plan2.relay.is_empty());
         let ev = c.republish("app/endpoints.json").unwrap().unwrap();
         assert_eq!((ev.stamp.origin.as_str(), ev.stamp.version), ("towerx", 4));
         assert_eq!(ev.stamp.writer.as_deref(), Some("towerx/external"));
         assert_eq!(ev.stamp.cause.as_deref(), Some(cause::EXTERNAL_EDIT));
+    }
+
+    /// P1: RouterSetTracker catches 2 -> 1 -> 2 flaps as well as 0 -> 1.
+    #[test]
+    fn router_set_tracker_detects_multi_router_flap() {
+        let z = |s: &[&str]| -> BTreeSet<String> { s.iter().map(|x| x.to_string()).collect() };
+        let mut tracker = RouterSetTracker::new(z(&["r1", "r2"]));
+        // Steady 2 -> 2: nothing added.
+        let d = tracker.update(z(&["r1", "r2"]));
+        assert!(d.added.is_empty() && !d.all_lost);
+        // Drop r2 (2 -> 1): not all lost, nothing added.
+        let d = tracker.update(z(&["r1"]));
+        assert!(d.added.is_empty() && !d.all_lost);
+        // r2 comes back (1 -> 2): detected!
+        let d = tracker.update(z(&["r1", "r2"]));
+        assert_eq!(d.added, vec!["r2".to_string()]);
+        assert!(!d.all_lost);
+        // Drop all (2 -> 0): all_lost.
+        let d = tracker.update(z(&[]));
+        assert!(d.added.is_empty() && d.all_lost);
+        // Reconnect (0 -> 1): detected!
+        let d = tracker.update(z(&["r1"]));
+        assert_eq!(d.added, vec!["r1".to_string()]);
+        assert!(!d.all_lost);
+    }
+
+    /// P3: external edit on disk when state == hub is still queued for
+    /// republish in plan_catchup_full and published as a new local version.
+    #[test]
+    fn catchup_plan_picks_up_external_disk_edit_when_state_equals_hub() {
+        let a = tempfile::tempdir().unwrap();
+        let mut c = core(a.path(), "s24");
+        c.fs.write_atomic("Notes/ext.md", b"v1").unwrap();
+        let v1 = c.on_local("Notes/ext.md").unwrap().unwrap();
+        // Hub has the exact same stamp as local state.
+        let plan0 = c.plan_catchup_full(std::slice::from_ref(&v1.stamp));
+        assert!(plan0.fetch.is_empty() && plan0.republish.is_empty() && plan0.relay.is_empty());
+        // External app edits the file on disk without notifying the agent.
+        std::thread::sleep(Duration::from_millis(5));
+        c.fs.write_atomic("Notes/ext.md", b"v2 external edit")
+            .unwrap();
+        let plan1 = c.plan_catchup_full(std::slice::from_ref(&v1.stamp));
+        assert!(plan1.fetch.is_empty());
+        assert_eq!(plan1.republish, vec!["Notes/ext.md".to_string()]);
+        let ev = c.republish("Notes/ext.md").unwrap().unwrap();
+        assert_eq!(ev.stamp.version, 2);
+        assert_eq!(ev.stamp.origin, "s24");
+        assert_eq!(ev.content.as_deref(), Some(b"v2 external edit".as_slice()));
     }
 
     /// A tombstone on the hub newer than what we last saw is applied (the

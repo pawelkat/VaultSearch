@@ -77,10 +77,12 @@ pub mod cause {
     pub const DELETE: &str = "delete";
     /// A recorded state the hub lacked, sent again during catch-up.
     pub const CATCHUP_REPUBLISH: &str = "catchup-republish";
+    /// A newer live foreign-origin state relayed to an older live hub entry during catch-up.
+    pub const CATCHUP_RELAY: &str = "catchup-relay";
     /// Found untracked by the first scan of a new agent state.
     pub const SEED: &str = "seed";
 
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 9] = [
         LOCAL_EDIT,
         EXTERNAL_EDIT,
         BISYNC_PULL,
@@ -88,6 +90,7 @@ pub mod cause {
         CONFLICT_COPY,
         DELETE,
         CATCHUP_REPUBLISH,
+        CATCHUP_RELAY,
         SEED,
     ];
 }

@@ -17,8 +17,8 @@ use crate::history::HistoryReply;
 use crate::key;
 
 pub use vault_common::session::{
-    clean_device, client_config, requester, router_config, router_count, with_from, BoxError,
-    CLI_REQUESTER, DEFAULT_PORT, UNKNOWN_REQUESTER,
+    clean_device, client_config, requester, router_config, router_count, router_zids, with_from,
+    BoxError, CLI_REQUESTER, DEFAULT_PORT, UNKNOWN_REQUESTER,
 };
 
 /// `<crate version>+<git short sha>` of this build. Presence keeps a
