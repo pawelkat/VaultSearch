@@ -16,6 +16,7 @@
 
 pub mod ack;
 pub mod agent;
+pub mod beacon;
 pub mod blob;
 pub mod caps;
 pub mod caps_fragments;

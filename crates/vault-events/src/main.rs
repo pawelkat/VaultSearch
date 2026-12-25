@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use std::io::Read;
 
 use vault_events::{
-    ack, agent, blob, caps, caps_fragments, claims, event, hub, key, net, presence, vault,
+    ack, agent, beacon, blob, caps, caps_fragments, claims, event, hub, key, net, presence, vault,
     zenoh_caps,
 };
 
@@ -283,6 +283,42 @@ enum Cmd {
         /// Default: `<vault>/Ontology` when present.
         #[arg(long)]
         policy_dir: Option<PathBuf>,
+    },
+    /// Show this device in Zorg without syncing a vault: declare
+    /// `vault/presence/<device>` and answer `vault/caps/<device>` (caps v3:
+    /// SoftwareInventory, local caps fragments, ZenohSession). No vault
+    /// folder, no state dir, no subscription to `vault/notes/**`.
+    Beacon {
+        /// Device id, for example `note4c`. Required: it names the presence
+        /// and caps keys, so it never defaults to the hostname.
+        #[arg(long)]
+        device: String,
+        /// Router endpoint(s) to dial, repeatable like `agent --connect`.
+        #[arg(long, default_values_t = [format!("tcp/127.0.0.1:{}", net::DEFAULT_PORT)])]
+        connect: Vec<String>,
+        /// Directory of local caps fragments (caps v3 documents, `*.json`)
+        /// whose nodes are appended to every `vault/caps/<device>` reply.
+        /// Default: `$XDG_CONFIG_HOME/vault-events/caps.d`, else
+        /// `~/.config/vault-events/caps.d`. A missing directory adds nothing.
+        #[arg(long, env = "VAULT_EVENTS_CAPS_DIR")]
+        caps_dir: Option<PathBuf>,
+        /// Do not read caps fragments.
+        #[arg(long, conflicts_with = "caps_dir")]
+        no_caps_dir: bool,
+        /// A fragment not rewritten for this many seconds loses its live
+        /// values (`ready`, `activeSessions`, `nCtx`, ...).
+        #[arg(long, default_value_t = caps_fragments::DEFAULT_LIVE_SECS)]
+        caps_fragment_live_secs: u64,
+        /// Loopback llama-server probed for the software inventory.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        caps_llama_url: String,
+        /// vault-searchd socket probed for the software inventory.
+        /// Default: `$XDG_RUNTIME_DIR/vault-search.sock`.
+        #[arg(long)]
+        caps_search_socket: Option<PathBuf>,
+        /// Loopback Qwen chat proxy probed for the software inventory.
+        #[arg(long, default_value = vault_events::sync_status::DEFAULT_PROXY_URL)]
+        caps_proxy_url: String,
     },
     /// Print one caps v3 document for vault search, after a live probe. Exits.
     Caps {
@@ -677,6 +713,42 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
                 policy_dir,
             };
             agent::run(opts, None).await
+        }
+        Cmd::Beacon {
+            device,
+            connect,
+            caps_dir,
+            no_caps_dir,
+            caps_fragment_live_secs,
+            caps_llama_url,
+            caps_search_socket,
+            caps_proxy_url,
+        } => {
+            if let Some(why) = beacon::device_problem(&device) {
+                return Err(why.into());
+            }
+            let fragments = fragment_dir(caps_dir, no_caps_dir, &device, caps_fragment_live_secs);
+            let opts = beacon::BeaconOpts {
+                device,
+                connect,
+                fragments,
+                llama_url: caps_llama_url,
+                search_socket: caps_search_socket.unwrap_or_else(caps::default_search_socket),
+                proxy_url: caps_proxy_url,
+            };
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let signals = tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                let _ = tx.send(true);
+            });
+            let result = beacon::run(opts, Some(rx)).await;
+            signals.abort();
+            result
         }
         Cmd::Caps {
             device,

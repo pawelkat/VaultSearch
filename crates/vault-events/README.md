@@ -318,6 +318,31 @@ path). It records the device and vault; the agent refuses a state file made
 for another device or vault.
 
 
+## Beacon: presence and caps without a vault (`beacon`)
+
+`vault-events beacon` makes a device show up in Zorg (VaultHome, zMonitor,
+`vault-events peers`) without holding or syncing a vault copy. It is meant
+for a host such as the plain Zenoh router on note4c.
+
+```sh
+vault-events beacon --device note4c --connect tcp/127.0.0.1:7447
+```
+
+- Opens a Zenoh client session to `--connect` (repeatable, default
+  `tcp/127.0.0.1:7447`; retried every 10 s like the agent). It never listens.
+- Declares the liveliness token `vault/presence/<device>` and answers the
+  presence queryable on the same key, like the agent, with role `beacon`.
+- Answers `vault/caps/<device>` with a caps v3 document: SoftwareInventory
+  (this vault-events build, plus vault-searchd, the chat proxy and
+  llama-server when they answer locally), valid fragments from `--caps-dir`
+  (default `~/.config/vault-events/caps.d`, `--no-caps-dir` turns it off),
+  and the ZenohSession node (role `client`). No AgentSyncStatus, because
+  nothing syncs.
+- `--device` is required and must match `[a-z0-9]+(-[a-z0-9]+)*`.
+- Reads, creates and watches no vault folder and no state dir, does not
+  subscribe to `vault/notes/**`, and starts no doorbell workers.
+- Runs until SIGINT or SIGTERM.
+
 ## Doorbell (worker + callback bridge)
 
 `vault-doorbell` is a library crate loaded by this binary. It is not a
