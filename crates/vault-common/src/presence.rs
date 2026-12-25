@@ -20,6 +20,9 @@ pub const PRESENCE_PREFIX: &str = "vault/presence";
 pub const PRESENCE_WILDCARD: &str = "vault/presence/*";
 /// The hub's registry (online + recently seen devices).
 pub const HUB_PRESENCE_KEY: &str = "vault/hub/presence";
+/// Liveliness token declared only by the primary hub (after startup reconcile).
+/// The standby watches this token to decide promotion and demotion; clients ignore it.
+pub const HUB_PRIMARY_KEY: &str = "vault/hub/primary";
 
 /// `vault/presence/<device>`
 pub fn presence_key(device: &str) -> String {

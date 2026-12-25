@@ -924,6 +924,89 @@ pub async fn replicate_from_primary(
     Ok(None)
 }
 
+/// Why a standby refused to promote to `Active`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromotionRefusal {
+    NoBootstrapMarker,
+    MissingPolicy,
+    InCooldown { remaining_secs: u64 },
+    StaleReplica { age_secs: u64, limit_secs: u64 },
+}
+
+impl std::fmt::Display for PromotionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PromotionRefusal::NoBootstrapMarker => {
+                f.write_str("no completed bootstrap marker (replica.json)")
+            }
+            PromotionRefusal::MissingPolicy => {
+                f.write_str("security policy files not loaded (fail-closed: never serve allow-all)")
+            }
+            PromotionRefusal::InCooldown { remaining_secs } => {
+                write!(f, "anti-flap cooldown active ({remaining_secs}s remaining)")
+            }
+            PromotionRefusal::StaleReplica {
+                age_secs,
+                limit_secs,
+            } => write!(
+                f,
+                "replica is stale ({age_secs}s since last pass > {limit_secs}s limit and was not continuously mirroring)"
+            ),
+        }
+    }
+}
+
+/// Fail-closed check run before transitioning `Passive -> Promoting`.
+pub fn check_promotion_allowed(
+    opts: &StandbyOpts,
+    marker: Option<&ReplicaMarker>,
+    policy_loaded_now: bool,
+    was_mirroring_until_loss: bool,
+    cooldown_remaining: Option<Duration>,
+    now_unix_ms: u64,
+) -> Result<(), PromotionRefusal> {
+    let Some(m) = marker else {
+        return Err(PromotionRefusal::NoBootstrapMarker);
+    };
+    if opts.require_policy && (!m.policy_loaded || !policy_loaded_now) {
+        return Err(PromotionRefusal::MissingPolicy);
+    }
+    if let Some(rem) = cooldown_remaining {
+        if !rem.is_zero() {
+            return Err(PromotionRefusal::InCooldown {
+                remaining_secs: rem.as_secs().max(1),
+            });
+        }
+    }
+    let age_ms = now_unix_ms.saturating_sub(m.last_pass_ms);
+    let limit_ms = opts.stale_limit.as_millis() as u64;
+    if !was_mirroring_until_loss && age_ms > limit_ms {
+        return Err(PromotionRefusal::StaleReplica {
+            age_secs: age_ms / 1000,
+            limit_secs: opts.stale_limit.as_secs(),
+        });
+    }
+    Ok(())
+}
+
+/// One-shot liveliness query checking whether `vault/hub/primary` is currently live.
+pub async fn primary_token_live(session: &Session, timeout: Duration) -> bool {
+    let Ok(replies) = session
+        .liveliness()
+        .get(crate::presence::HUB_PRIMARY_KEY)
+        .timeout(timeout)
+        .await
+    else {
+        return false;
+    };
+    while let Ok(reply) = replies.recv_async().await {
+        if reply.result().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,5 +1037,62 @@ mod tests {
         assert_eq!(StandbyState::Active.as_str(), "active");
         assert_eq!(StandbyState::Demoting.as_str(), "demoting");
         assert_eq!(StandbyState::Reconciling.as_str(), "reconciling");
+    }
+
+    #[test]
+    fn promotion_guard_enforces_marker_policy_cooldown_and_staleness() {
+        let opts = StandbyOpts::default();
+        let now = 1_700_001_000_000u64;
+        let good_marker = ReplicaMarker {
+            format: 1,
+            last_pass_ms: now - 10_000,
+            primary_name: "box".into(),
+            entry_count: 10,
+            policy_loaded: true,
+            policy_files: 2,
+        };
+
+        assert_eq!(
+            check_promotion_allowed(&opts, None, true, true, None, now),
+            Err(PromotionRefusal::NoBootstrapMarker)
+        );
+        assert_eq!(
+            check_promotion_allowed(&opts, Some(&good_marker), false, true, None, now),
+            Err(PromotionRefusal::MissingPolicy)
+        );
+        let no_pol = ReplicaMarker {
+            policy_loaded: false,
+            ..good_marker.clone()
+        };
+        assert_eq!(
+            check_promotion_allowed(&opts, Some(&no_pol), true, true, None, now),
+            Err(PromotionRefusal::MissingPolicy)
+        );
+        assert_eq!(
+            check_promotion_allowed(
+                &opts,
+                Some(&good_marker),
+                true,
+                true,
+                Some(Duration::from_secs(30)),
+                now,
+            ),
+            Err(PromotionRefusal::InCooldown { remaining_secs: 30 })
+        );
+        let stale = ReplicaMarker {
+            last_pass_ms: now - 700_000, // 700s > 600s default stale_limit
+            ..good_marker.clone()
+        };
+        assert_eq!(
+            check_promotion_allowed(&opts, Some(&stale), true, false, None, now),
+            Err(PromotionRefusal::StaleReplica {
+                age_secs: 700,
+                limit_secs: 600,
+            })
+        );
+        // Stale pass is allowed if standby was continuously mirroring until primary disappeared.
+        assert!(check_promotion_allowed(&opts, Some(&stale), true, true, None, now).is_ok());
+        // Fresh marker + loaded policy + no cooldown passes.
+        assert!(check_promotion_allowed(&opts, Some(&good_marker), true, false, None, now).is_ok());
     }
 }

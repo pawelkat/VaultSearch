@@ -161,6 +161,15 @@ enum Cmd {
         /// Seconds between periodic standby replication passes.
         #[arg(long, default_value_t = 60)]
         replication_interval: u64,
+        /// Seconds primary must be absent before standby promotes (default 45).
+        #[arg(long, default_value_t = 45)]
+        promote_grace_secs: u64,
+        /// Seconds after demotion before standby may promote again (default 120).
+        #[arg(long, default_value_t = 120)]
+        promote_cooldown_secs: u64,
+        /// Max age in seconds of last replication pass when not mirroring (default 600).
+        #[arg(long, default_value_t = 600)]
+        stale_limit_secs: u64,
         /// vault-rclone config.env; enables `vault-rclone backup` after
         /// stored changes. Off unless given.
         #[arg(long)]
@@ -605,6 +614,9 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             name,
             role,
             replication_interval,
+            promote_grace_secs,
+            promote_cooldown_secs,
+            stale_limit_secs,
             backup_config,
             backup_interval,
             backup_dry_run,
@@ -617,6 +629,9 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             }
             let standby = vault_events::standby::StandbyOpts {
                 replication_interval: Duration::from_secs(replication_interval),
+                promote_grace: Duration::from_secs(promote_grace_secs),
+                promote_cooldown: Duration::from_secs(promote_cooldown_secs),
+                stale_limit: Duration::from_secs(stale_limit_secs),
                 ..Default::default()
             };
             let opts = hub::HubOpts {

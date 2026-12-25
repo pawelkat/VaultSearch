@@ -21,7 +21,8 @@ use crate::net::{self, AccessReply, AccessStatus, BoxError, IndexReply};
 use crate::policy::{self, HubAudiences, Policy};
 use crate::presence;
 use crate::standby::{
-    self, HubRole, ReplicaMarker, ReplicaMeta, ReplicaServer, StandbyOpts, StandbyState,
+    self, HubRole, PromotionRefusal, ReplicaMarker, ReplicaMeta, ReplicaServer, StandbyOpts,
+    StandbyState,
 };
 use crate::store::HubStore;
 use crate::vault::is_synced_path;
@@ -627,9 +628,27 @@ pub async fn run(
             }
         };
 
+    // Primary declares vault/hub/primary so standby watches it for promotion/demotion.
+    let _primary_token = if opts.role == HubRole::Primary {
+        match session
+            .liveliness()
+            .declare_token(presence::HUB_PRIMARY_KEY)
+            .await
+        {
+            Ok(tok) => Some(tok),
+            Err(e) => {
+                tracing::warn!("primary liveliness token not declared: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Serving queryables + vault/hub/presence: Primary starts serving right
-    // away (Phase 3 adds startup reconciliation first); Standby starts passive.
-    let _serving: Option<HubServing> = if opts.role == HubRole::Primary {
+    // away (Phase 3 adds startup reconciliation first); Standby starts passive
+    // and promotes to Active only when primary is absent for promote_grace.
+    let mut serving: Option<HubServing> = if opts.role == HubRole::Primary {
         Some(
             HubServing::start(
                 &session,
@@ -642,6 +661,30 @@ pub async fn run(
                 registry.clone(),
             )
             .await?,
+        )
+    } else {
+        None
+    };
+
+    // Standby watches both vault/hub/primary and vault/hub/presence tokens.
+    let primary_sub = if opts.role == HubRole::Standby {
+        Some(
+            session
+                .liveliness()
+                .declare_subscriber(presence::HUB_PRIMARY_KEY)
+                .history(true)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let hub_pres_sub = if opts.role == HubRole::Standby {
+        Some(
+            session
+                .liveliness()
+                .declare_subscriber(presence::HUB_PRESENCE_KEY)
+                .history(true)
+                .await?,
         )
     } else {
         None
@@ -674,8 +717,16 @@ pub async fn run(
     let mut backup_due: Option<Instant> = None;
     let mut backup_tick = tokio::time::interval(Duration::from_secs(5));
 
-    // Standby passive replication state & timer (Phase 1).
+    // Standby state machine & timers (Phases 1-2).
     let mut standby_state = StandbyState::Bootstrap;
+    let mut primary_tokens: u32 = 0;
+    let mut hub_presence_tokens: u32 = 0;
+    let mut both_absent_since: Option<Instant> = None;
+    let mut was_mirroring_until_loss = false;
+    let mut last_demoted_at: Option<Instant> = None;
+    let mut last_refusal: Option<PromotionRefusal> = None;
+    let mut reconciling_since: Option<Instant> = None;
+    let mut state_tick = tokio::time::interval(Duration::from_millis(200));
     let mut next_replication = if opts.role == HubRole::Standby {
         Some(tokio::time::Instant::now())
     } else {
@@ -835,12 +886,252 @@ pub async fn run(
                 tracing::info!("device {}: {} {}", info.device, info.role, info.build);
                 registry.lock().await.set_info(info);
             }
+            s = async {
+                match primary_sub.as_ref() {
+                    Some(sub) => sub.recv_async().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(sample) = s else { break };
+                match sample.kind() {
+                    zenoh::sample::SampleKind::Put => {
+                        primary_tokens = primary_tokens.saturating_add(1);
+                        both_absent_since = None;
+                        if standby_state == StandbyState::Passive {
+                            was_mirroring_until_loss = true;
+                            last_refusal = None;
+                            // Trigger a fresh replication pass whenever primary appears.
+                            next_replication = Some(tokio::time::Instant::now());
+                        } else if standby_state == StandbyState::Active {
+                            tracing::info!(
+                                "standby {}: Active -> Demoting (vault/hub/primary appeared)",
+                                opts.name
+                            );
+                            standby_state = StandbyState::Demoting;
+                            meta.lock().await.state = standby_state.as_str().to_string();
+                            // Undeclare hub queryables, src=hub blob server, and vault/hub/presence FIRST.
+                            serving = None;
+                            meta.lock().await.serving = false;
+                            last_demoted_at = Some(Instant::now());
+                            standby_state = StandbyState::Reconciling;
+                            reconciling_since = Some(Instant::now());
+                            meta.lock().await.state = standby_state.as_str().to_string();
+                            tracing::info!(
+                                "standby {}: Demoting -> Reconciling (hub queryables undeclared)",
+                                opts.name
+                            );
+                        }
+                    }
+                    zenoh::sample::SampleKind::Delete => {
+                        primary_tokens = primary_tokens.saturating_sub(1);
+                        if standby_state == StandbyState::Passive
+                            && primary_tokens == 0
+                            && hub_presence_tokens == 0
+                            && both_absent_since.is_none()
+                        {
+                            both_absent_since = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+            s = async {
+                match hub_pres_sub.as_ref() {
+                    Some(sub) => sub.recv_async().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(sample) = s else { break };
+                match sample.kind() {
+                    zenoh::sample::SampleKind::Put => {
+                        hub_presence_tokens = hub_presence_tokens.saturating_add(1);
+                        if standby_state == StandbyState::Passive {
+                            both_absent_since = None;
+                        }
+                    }
+                    zenoh::sample::SampleKind::Delete => {
+                        hub_presence_tokens = hub_presence_tokens.saturating_sub(1);
+                        if standby_state == StandbyState::Passive
+                            && primary_tokens == 0
+                            && hub_presence_tokens == 0
+                            && both_absent_since.is_none()
+                        {
+                            both_absent_since = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+            _ = state_tick.tick(), if opts.role == HubRole::Standby => {
+                match standby_state {
+                    StandbyState::Passive => {
+                        if primary_tokens > 0 || hub_presence_tokens > 0 {
+                            both_absent_since = None;
+                            last_refusal = None;
+                        } else {
+                            let since = *both_absent_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= opts.standby.promote_grace {
+                                let marker = ReplicaMarker::load(&opts.data_dir);
+                                let policy_loaded_now = meta.lock().await.policy_loaded;
+                                let cooldown_rem = last_demoted_at.and_then(|t| {
+                                    opts.standby.promote_cooldown.checked_sub(t.elapsed())
+                                });
+                                match standby::check_promotion_allowed(
+                                    &opts.standby,
+                                    marker.as_ref(),
+                                    policy_loaded_now,
+                                    was_mirroring_until_loss,
+                                    cooldown_rem,
+                                    now_ms(),
+                                ) {
+                                    Err(reason) => {
+                                        if last_refusal.as_ref() != Some(&reason) {
+                                            tracing::warn!(
+                                                "standby {}: refusing promotion: {reason}",
+                                                opts.name
+                                            );
+                                            last_refusal = Some(reason);
+                                        }
+                                    }
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            "standby {}: Passive -> Promoting (primary absent {}s)",
+                                            opts.name,
+                                            since.elapsed().as_secs()
+                                        );
+                                        standby_state = StandbyState::Promoting;
+                                        meta.lock().await.state = standby_state.as_str().to_string();
+
+                                        // Re-check before declaring anything.
+                                        let tok_live = primary_tokens > 0
+                                            || standby::primary_token_live(
+                                                &session,
+                                                opts.standby.query_timeout,
+                                            )
+                                            .await;
+                                        let idx_live = if tok_live {
+                                            false
+                                        } else {
+                                            net::fetch_index(
+                                                &session,
+                                                &opts.name,
+                                                opts.standby.query_timeout,
+                                            )
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|i| i.hub != opts.name)
+                                        };
+                                        if tok_live || idx_live {
+                                            tracing::info!(
+                                                "standby {}: Promoting -> Passive (primary answered re-check)",
+                                                opts.name
+                                            );
+                                            standby_state = StandbyState::Passive;
+                                            meta.lock().await.state =
+                                                standby_state.as_str().to_string();
+                                            both_absent_since = None;
+                                            next_replication = Some(tokio::time::Instant::now());
+                                        } else {
+                                            match HubServing::start(
+                                                &session,
+                                                opts.name.clone(),
+                                                hub_build.clone(),
+                                                store.clone(),
+                                                history.clone(),
+                                                audiences.clone(),
+                                                acks.clone(),
+                                                registry.clone(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(s) => {
+                                                    serving = Some(s);
+                                                    standby_state = StandbyState::Active;
+                                                    last_refusal = None;
+                                                    {
+                                                        let mut m = meta.lock().await;
+                                                        m.state =
+                                                            standby_state.as_str().to_string();
+                                                        m.serving = true;
+                                                        m.failover_since_ms = Some(now_ms());
+                                                        m.failover_paths.clear();
+                                                    }
+                                                    tracing::info!(
+                                                        "standby {}: Promoting -> Active (now serving catch-up)",
+                                                        opts.name
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    tracing::error!(
+                                                        "standby {}: failed to declare serving queryables: {e}; returning to Passive",
+                                                        opts.name
+                                                    );
+                                                    standby_state = StandbyState::Passive;
+                                                    meta.lock().await.state =
+                                                        standby_state.as_str().to_string();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StandbyState::Reconciling => {
+                        let waited = reconciling_since
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        let primary_serving = hub_presence_tokens > 0
+                            || waited >= Duration::from_secs(10);
+                        if primary_serving {
+                            let _ = standby::replicate_from_primary(
+                                &session,
+                                &opts.name,
+                                &store,
+                                &history,
+                                &audiences,
+                                &acks,
+                                opts.policy_dir.as_ref(),
+                                &partial_dir,
+                                &opts.transfer,
+                                opts.standby.query_timeout,
+                            )
+                            .await;
+                            {
+                                let mut m = meta.lock().await;
+                                m.failover_since_ms = None;
+                                m.failover_paths.clear();
+                                m.state = StandbyState::Passive.as_str().to_string();
+                            }
+                            standby_state = StandbyState::Passive;
+                            reconciling_since = None;
+                            both_absent_since = None;
+                            was_mirroring_until_loss = true;
+                            next_replication = Some(
+                                tokio::time::Instant::now() + opts.standby.replication_interval,
+                            );
+                            tracing::info!(
+                                "standby {}: Reconciling -> Passive (failback complete)",
+                                opts.name
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ = async {
                 match next_replication {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                if matches!(
+                    standby_state,
+                    StandbyState::Active | StandbyState::Demoting | StandbyState::Reconciling
+                ) {
+                    next_replication =
+                        Some(tokio::time::Instant::now() + opts.standby.replication_interval);
+                    continue;
+                }
                 match standby::replicate_from_primary(
                     &session,
                     &opts.name,
@@ -891,6 +1182,7 @@ pub async fn run(
                             if standby_state == StandbyState::Bootstrap {
                                 if !opts.standby.require_policy || sum.policy_loaded {
                                     standby_state = StandbyState::Passive;
+                                    was_mirroring_until_loss = true;
                                     meta.lock().await.state = standby_state.as_str().to_string();
                                     tracing::info!(
                                         "standby {}: Bootstrap -> Passive (initial sync complete: {} entries, policy_loaded={})",
@@ -918,6 +1210,29 @@ pub async fn run(
                             "standby {}: no primary reachable for replication pass",
                             opts.name
                         );
+                        if standby_state == StandbyState::Bootstrap {
+                            let marker = ReplicaMarker::load(&opts.data_dir);
+                            let pol_ok = meta.lock().await.policy_loaded;
+                            if standby::check_promotion_allowed(
+                                &opts.standby,
+                                marker.as_ref(),
+                                pol_ok,
+                                false,
+                                None,
+                                now_ms(),
+                            )
+                            .is_ok()
+                            {
+                                standby_state = StandbyState::Passive;
+                                was_mirroring_until_loss = false;
+                                both_absent_since = Some(Instant::now());
+                                meta.lock().await.state = standby_state.as_str().to_string();
+                                tracing::info!(
+                                    "standby {}: Bootstrap -> Passive (using fresh replica.json while primary absent)",
+                                    opts.name
+                                );
+                            }
+                        }
                         let delay = if standby_state == StandbyState::Bootstrap {
                             opts.standby.replication_interval.min(Duration::from_secs(2))
                         } else {
@@ -963,6 +1278,7 @@ pub async fn run(
             } => break,
         }
     }
+    drop(serving);
     session.close().await?;
     Ok(())
 }

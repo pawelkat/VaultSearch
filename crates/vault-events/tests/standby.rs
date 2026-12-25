@@ -360,3 +360,315 @@ async fn phase1_passive_replication_bootstrap_blobs_tombstones_and_restart() {
     standby2.stop().await;
     client.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_failover_promotes_serves_agent_catchup_and_enforces_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let router_port = free_port();
+    let primary_port = free_port();
+    let _router = open_router(router_port).await;
+
+    let transfer = TransferOpts {
+        inline_max: 2048,
+        chunk_size: 4096,
+        chunk_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+
+    let primary_dir = tmp.path().join("primary");
+    {
+        let mut st =
+            HubStore::open_with(&primary_dir, transfer.inline_max, transfer.chunk_size).unwrap();
+        st.offer(&NoteEvent::put(
+            "Ontology/instances/zones.ttl",
+            MINIMAL_POLICY_TTL.as_bytes().to_vec(),
+            "box",
+            1,
+            None,
+            1000,
+        ))
+        .unwrap();
+        st.offer(&NoteEvent::put(
+            "Notes/hello.md",
+            b"from primary".to_vec(),
+            "box",
+            1,
+            None,
+            1001,
+        ))
+        .unwrap();
+        st.offer(&NoteEvent::put(
+            "Private/secret.md",
+            b"pawel eyes only".to_vec(),
+            "box",
+            1,
+            None,
+            1002,
+        ))
+        .unwrap();
+        let big: Vec<u8> = (0..6000usize).map(|i| (i % 239) as u8).collect();
+        st.offer(&NoteEvent::put(
+            "Attachments/big.bin",
+            big,
+            "box",
+            1,
+            None,
+            1003,
+        ))
+        .unwrap();
+    }
+
+    let standby_opts = StandbyOpts {
+        replication_interval: Duration::from_secs(1),
+        promote_grace: Duration::from_secs(1),
+        promote_cooldown: Duration::from_secs(5),
+        stale_limit: Duration::from_secs(600),
+        query_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+
+    let primary = start_primary(
+        &primary_dir,
+        primary_port,
+        vec![format!("tcp/127.0.0.1:{router_port}")],
+        transfer.clone(),
+        standby_opts.clone(),
+    );
+
+    let client = open_client(router_port).await;
+    wait_for("primary presence", || async {
+        presence::fetch_hub_presence(&client, "s24", Duration::from_secs(2))
+            .await
+            .is_some()
+    })
+    .await;
+
+    let standby_dir = tmp.path().join("standby");
+    let standby = start_standby(&standby_dir, router_port, transfer.clone(), standby_opts);
+
+    wait_for("standby passive", || async {
+        standby::discover_replicas(&client, Duration::from_secs(1))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .any(|r| r.hub == "note4c-standby" && r.state == "passive" && !r.serving)
+    })
+    .await;
+
+    // Kill primary -> standby must promote to Active after promote_grace.
+    primary.stop().await;
+
+    wait_for("standby promotes to Active", || async {
+        let idx = net::fetch_index(&client, "s24", Duration::from_secs(1))
+            .await
+            .ok()
+            .flatten();
+        let pres = presence::fetch_hub_presence(&client, "s24", Duration::from_secs(1)).await;
+        idx.is_some_and(|i| i.hub == "note4c-standby")
+            && pres.is_some_and(|p| p.hub == "note4c-standby")
+    })
+    .await;
+
+    // Security-zone parity: s24 (zone-pawel) sees Private/secret.md; guest does NOT.
+    let s24_idx = net::fetch_index(&client, "s24", Duration::from_secs(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s24_idx.stamps.iter().any(|s| s.path == "Private/secret.md"));
+    let guest_idx = net::fetch_index(&client, "guest", Duration::from_secs(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(guest_idx.stamps.iter().any(|s| s.path == "Notes/hello.md"));
+    assert!(
+        !guest_idx
+            .stamps
+            .iter()
+            .any(|s| s.path == "Private/secret.md"),
+        "promoted standby must enforce security-zone filtering"
+    );
+
+    // Start a real agent (zero client changes!) and verify it catches up notes + blob from standby.
+    let agent_vault = tmp.path().join("s24-vault");
+    let agent_state = tmp.path().join("s24-state");
+    std::fs::create_dir_all(&agent_vault).unwrap();
+    let (atx, arx) = watch::channel(false);
+    let aopts = vault_events::agent::AgentOpts {
+        vault: agent_vault.clone(),
+        device: "s24".into(),
+        state_dir: agent_state,
+        connect: vec![format!("tcp/127.0.0.1:{router_port}")],
+        listen: vec![],
+        max_bytes: 1 << 20,
+        max_delete: 50,
+        min_files: 0,
+        debounce: Duration::from_millis(50),
+        catchup_interval: Duration::from_secs(2),
+        rescan_interval: Duration::from_secs(4),
+        query_timeout: Duration::from_secs(3),
+        program: vault_events::agent::DEFAULT_PROGRAM.into(),
+        bisync_marker_dir: None,
+        transfer: transfer.clone(),
+        hub_wait: Duration::from_secs(5),
+        catchup_debounce: Duration::from_millis(100),
+        caps: None,
+        caps_llama_url: "http://127.0.0.1:1".into(),
+        caps_search_socket: std::env::temp_dir().join("vault-search-standby-test.sock"),
+        caps_model_env: None,
+        caps_allowlist: None,
+        caps_fragments: None,
+        caps_status: false,
+        caps_proxy_url: "http://127.0.0.1:1".into(),
+        host_doorbell: false,
+        policy_dir: None,
+    };
+    let agent_task = tokio::spawn(async move {
+        vault_events::agent::run(aopts, Some(arx)).await.unwrap();
+    });
+
+    wait_for("agent catches up from promoted standby", || async {
+        agent_vault.join("Notes/hello.md").exists()
+            && agent_vault.join("Private/secret.md").exists()
+            && agent_vault.join("Attachments/big.bin").exists()
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(agent_vault.join("Notes/hello.md")).unwrap(),
+        "from primary"
+    );
+    assert_eq!(
+        std::fs::read(agent_vault.join("Attachments/big.bin"))
+            .unwrap()
+            .len(),
+        6000
+    );
+
+    let _ = atx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), agent_task).await;
+    standby.stop().await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_fail_closed_uninitialized_missing_policy_and_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let router_port = free_port();
+    let _router = open_router(router_port).await;
+    let client = open_client(router_port).await;
+
+    let transfer = TransferOpts {
+        inline_max: 2048,
+        chunk_size: 4096,
+        chunk_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let fast_opts = StandbyOpts {
+        replication_interval: Duration::from_millis(400),
+        promote_grace: Duration::from_millis(500),
+        promote_cooldown: Duration::from_secs(5),
+        stale_limit: Duration::from_secs(2),
+        query_timeout: Duration::from_millis(500),
+        require_policy: true,
+        ..Default::default()
+    };
+
+    // Case A: Uninitialized standby (no replica.json) with no primary -> refuses promotion.
+    let dir_a = tmp.path().join("standby-uninit");
+    let sb_a = start_standby(&dir_a, router_port, transfer.clone(), fast_opts.clone());
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(
+        net::fetch_index(&client, "s24", Duration::from_millis(600))
+            .await
+            .unwrap()
+            .is_none(),
+        "uninitialized standby must not promote"
+    );
+    sb_a.stop().await;
+
+    // Case B: Primary without policy files -> standby replicates notes, writes marker with
+    // policy_loaded=false, and refuses to promote when primary disappears (never serves allow-all).
+    let primary_port = free_port();
+    let primary_dir = tmp.path().join("primary-nopol");
+    {
+        let mut st =
+            HubStore::open_with(&primary_dir, transfer.inline_max, transfer.chunk_size).unwrap();
+        st.offer(&NoteEvent::put(
+            "Notes/only.md",
+            b"no policy".to_vec(),
+            "box",
+            1,
+            None,
+            1000,
+        ))
+        .unwrap();
+    }
+    let primary = start_primary(
+        &primary_dir,
+        primary_port,
+        vec![format!("tcp/127.0.0.1:{router_port}")],
+        transfer.clone(),
+        fast_opts.clone(),
+    );
+    wait_for("primary-nopol presence", || async {
+        presence::fetch_hub_presence(&client, "s24", Duration::from_secs(1))
+            .await
+            .is_some()
+    })
+    .await;
+    let dir_b = tmp.path().join("standby-nopol");
+    let sb_b = start_standby(&dir_b, router_port, transfer.clone(), fast_opts.clone());
+    wait_for(
+        "standby-nopol writes marker with policy_loaded=false",
+        || async {
+            ReplicaMarker::load(&dir_b).is_some_and(|m| !m.policy_loaded && m.entry_count == 1)
+        },
+    )
+    .await;
+    primary.stop().await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(
+        net::fetch_index(&client, "s24", Duration::from_millis(600))
+            .await
+            .unwrap()
+            .is_none(),
+        "standby without policy files must refuse promotion (fail closed)"
+    );
+    sb_b.stop().await;
+
+    // Case C: Stale replica.json (last_pass_ms far in the past) with policy present -> refuses promotion.
+    let dir_c = tmp.path().join("standby-stale");
+    {
+        let mut st = HubStore::open_with(&dir_c, transfer.inline_max, transfer.chunk_size).unwrap();
+        st.offer(&NoteEvent::put(
+            "Ontology/instances/zones.ttl",
+            MINIMAL_POLICY_TTL.as_bytes().to_vec(),
+            "box",
+            1,
+            None,
+            1000,
+        ))
+        .unwrap();
+        ReplicaMarker {
+            format: 1,
+            last_pass_ms: 1_000, // very old (> stale_limit)
+            primary_name: "primary".into(),
+            entry_count: 1,
+            policy_loaded: true,
+            policy_files: 1,
+        }
+        .save(&dir_c)
+        .unwrap();
+    }
+    let sb_c = start_standby(&dir_c, router_port, transfer, fast_opts);
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(
+        net::fetch_index(&client, "s24", Duration::from_millis(600))
+            .await
+            .unwrap()
+            .is_none(),
+        "stale standby must refuse promotion"
+    );
+    sb_c.stop().await;
+
+    client.close().await.unwrap();
+}
