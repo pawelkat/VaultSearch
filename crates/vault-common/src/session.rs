@@ -107,6 +107,16 @@ pub async fn router_count(session: &zenoh::Session) -> usize {
     session.info().routers_zid().await.count()
 }
 
+/// Zenoh IDs of routers this session is connected to right now.
+pub async fn router_zids(session: &zenoh::Session) -> std::collections::BTreeSet<String> {
+    session
+        .info()
+        .routers_zid()
+        .await
+        .map(|z| z.to_string())
+        .collect()
+}
+
 /// One remote get. `Ok(None)` means nobody answered before `timeout`.
 pub async fn get_bytes(
     session: &zenoh::Session,

@@ -104,6 +104,9 @@ pub struct AgentSync {
     pub files: Option<u64>,
     /// Reason noted while the current catch-up runs, used if it fails.
     pub noted_error: Option<CatchUpError>,
+    /// Local > hub states skipped during the last catch-up (e.g. blocked by
+    /// anti-resurrection). Internal/local counter; not advertised in caps v3.
+    pub skipped_divergence: u64,
 }
 
 impl Default for AgentSync {
@@ -119,6 +122,7 @@ impl Default for AgentSync {
             notes: None,
             files: None,
             noted_error: None,
+            skipped_divergence: 0,
         }
     }
 }
@@ -184,6 +188,11 @@ impl Tracker {
             s.behind_hub = Some(failed as u64);
             s.last_sync_ms = Some(at_ms);
         });
+    }
+
+    /// Record how many local > hub states were skipped on the last catch-up.
+    pub fn set_skipped_divergence(&self, count: u64) {
+        self.update(|s| s.skipped_divergence = count);
     }
 
     pub fn catch_up_failed(&self, why: CatchUpError) {
@@ -695,6 +704,7 @@ mod tests {
                 notes: Some(806),
                 files: Some(1169),
                 noted_error: None,
+                skipped_divergence: 2,
             };
             let mut nodes = vec![agent_sync_node(
                 device,

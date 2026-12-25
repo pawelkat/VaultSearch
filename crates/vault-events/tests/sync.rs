@@ -1114,3 +1114,212 @@ async fn caps_carry_agent_and_hub_sync_status() {
     a.stop().await;
     hub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_safe_descendant_relay_and_p2_skipped_divergence_over_zenoh() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name);
+    let hub_dir = p("hub");
+    let vs24 = p("vault-s24");
+    let ss24 = p("state-s24");
+    std::fs::create_dir_all(&vs24).unwrap();
+    std::fs::create_dir_all(&ss24).unwrap();
+
+    let port = free_port();
+    let hub = start_hub(&hub_dir, port);
+    hub_ready(port).await;
+
+    // Hub holds Notes/oled.md v1 (live, origin = latitude).
+    let client = open_client(port).await;
+    let mut v1 = event::NoteEvent::put(
+        "Notes/oled.md",
+        b"v1 from latitude\n".to_vec(),
+        "latitude",
+        1,
+        None,
+        1_000,
+    );
+    v1.stamp.writer = Some("latitude/grok".to_string());
+    v1.stamp.cause = Some(event::cause::LOCAL_EDIT.to_string());
+    net::publish(&client, &v1).await.unwrap();
+    let t = Instant::now();
+    loop {
+        if let Ok(Some(ev)) =
+            net::fetch_note(&client, "Notes/oled.md", "test", Duration::from_secs(2)).await
+        {
+            if ev.stamp.version == 1 {
+                break;
+            }
+        }
+        assert!(t.elapsed() < T, "hub never stored oled v1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // s24 received v2 live from latitude while the hub was unreachable, PLUS an
+    // unknown foreign file the hub never had (anti-resurrection must block it).
+    let mut v2 = event::NoteEvent::put(
+        "Notes/oled.md",
+        b"v2 from latitude\n".to_vec(),
+        "latitude",
+        2,
+        Some(v1.stamp.sha256.clone()),
+        2_000,
+    );
+    v2.stamp.writer = Some("latitude/grok".to_string());
+    v2.stamp.cause = Some(event::cause::LOCAL_EDIT.to_string());
+    let unknown = event::NoteEvent::put(
+        "Notes/unknown-foreign.md",
+        b"never on hub\n".to_vec(),
+        "latitude",
+        1,
+        None,
+        2_500,
+    );
+
+    let mut core = agent::AgentCore::new(
+        vault_events::vault::VaultFs::new(&vs24, 10 * 1024 * 1024),
+        "s24",
+        vault_events::state::AgentState::new("s24", &vs24),
+        Some(ss24.join("state.json")),
+    );
+    core.on_incoming(&v1).unwrap();
+    core.on_incoming(&v2).unwrap();
+    core.on_incoming(&unknown).unwrap();
+    core.save_if_dirty().unwrap();
+
+    // Run one catch-up pass for s24 against the hub.
+    let link = agent::Link {
+        session: client.clone(),
+        cache: std::sync::Arc::new(vault_events::blob::OutgoingCache::default()),
+        transfer: vault_events::blob::TransferOpts::default(),
+        partial_dir: ss24.join("partial"),
+        device: "s24".to_string(),
+        vault: vs24.clone(),
+        status: core.status.clone(),
+    };
+    let ok = agent::catch_up(&mut core, &link, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(ok, "hub answered catch-up");
+
+    // P0: hub now holds v2 with preserved origin & writer and cause = catchup-relay.
+    let t = Instant::now();
+    let stored = loop {
+        if let Ok(Some(ev)) =
+            net::fetch_note(&client, "Notes/oled.md", "test", Duration::from_secs(2)).await
+        {
+            if ev.stamp.version == 2 {
+                break ev;
+            }
+        }
+        assert!(t.elapsed() < T, "hub never received relayed oled v2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        stored.content.as_deref(),
+        Some(b"v2 from latitude\n".as_slice())
+    );
+    assert_eq!(stored.stamp.origin, "latitude");
+    assert_eq!(stored.stamp.writer.as_deref(), Some("latitude/grok"));
+    assert_eq!(
+        stored.stamp.cause.as_deref(),
+        Some(event::cause::CATCHUP_RELAY)
+    );
+
+    // Anti-resurrection invariant: unknown foreign note was NOT relayed to hub.
+    let missing = net::fetch_note(
+        &client,
+        "Notes/unknown-foreign.md",
+        "test",
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(
+        missing.is_none(),
+        "unknown foreign note must not be relayed"
+    );
+
+    // P2: SyncStatus recorded skipped_divergence == 1.
+    assert_eq!(core.status.snapshot().skipped_divergence, 1);
+
+    client.close().await.unwrap();
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3_pre_catchup_scan_converges_external_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name);
+    let hub_dir = p("hub");
+    let vs24 = p("vault-s24");
+    let ss24 = p("state-s24");
+    std::fs::create_dir_all(vs24.join("Notes")).unwrap();
+    std::fs::create_dir_all(&ss24).unwrap();
+
+    let port = free_port();
+    let hub = start_hub(&hub_dir, port);
+    hub_ready(port).await;
+
+    let client = open_client(port).await;
+
+    // Initial tracked file v1 synced to hub.
+    std::fs::write(vs24.join("Notes/ext.md"), "v1\n").unwrap();
+    let mut core = agent::AgentCore::new(
+        vault_events::vault::VaultFs::new(&vs24, 10 * 1024 * 1024),
+        "s24",
+        vault_events::state::AgentState::new("s24", &vs24),
+        Some(ss24.join("state.json")),
+    );
+    let link = agent::Link {
+        session: client.clone(),
+        cache: std::sync::Arc::new(vault_events::blob::OutgoingCache::default()),
+        transfer: vault_events::blob::TransferOpts::default(),
+        partial_dir: ss24.join("partial"),
+        device: "s24".to_string(),
+        vault: vs24.clone(),
+        status: core.status.clone(),
+    };
+    let v1 = core.on_local("Notes/ext.md").unwrap().unwrap();
+    net::publish(&client, &v1).await.unwrap();
+    core.save_if_dirty().unwrap();
+    let t = Instant::now();
+    loop {
+        if let Ok(Some(ev)) =
+            net::fetch_note(&client, "Notes/ext.md", "test", Duration::from_secs(2)).await
+        {
+            if ev.stamp.version == 1 {
+                break;
+            }
+        }
+        assert!(t.elapsed() < T, "hub never stored ext v1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // External edit on disk (outside the sync engine) while state == hub.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    std::fs::write(vs24.join("Notes/ext.md"), "v2 external\n").unwrap();
+
+    // A single catch_up pass (with seeding = false) picks up and publishes it.
+    core.seeding = false;
+    let ok = agent::catch_up(&mut core, &link, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(ok);
+    let t = Instant::now();
+    let stored = loop {
+        if let Ok(Some(ev)) =
+            net::fetch_note(&client, "Notes/ext.md", "test", Duration::from_secs(2)).await
+        {
+            if ev.stamp.version == 2 {
+                break ev;
+            }
+        }
+        assert!(t.elapsed() < T, "hub never received external edit v2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(stored.content.as_deref(), Some(b"v2 external\n".as_slice()));
+
+    client.close().await.unwrap();
+    hub.stop().await;
+}
