@@ -1,0 +1,362 @@
+//! End-to-end tests for the active-passive standby hub over real Zenoh
+//! sessions: a standalone router (modelling note4c's zenohd), a primary hub,
+//! a client-mode standby hub, and agents on loopback TCP.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use vault_events::ack::{self, TransferAck};
+use vault_events::blob::TransferOpts;
+use vault_events::event::NoteEvent;
+use vault_events::standby::{self, HubRole, ReplicaMarker, StandbyOpts};
+use vault_events::store::HubStore;
+use vault_events::{hub, net, presence};
+
+const T: Duration = Duration::from_secs(20);
+
+const MINIMAL_POLICY_TTL: &str = r#"
+@prefix vault: <https://pawelkat.github.io/vault-ontology/ns#> .
+@prefix zorg:  <https://pawelkat.github.io/vault-ontology/zorg#> .
+@prefix vid:   <https://pawelkat.github.io/vault-ontology/id/> .
+
+vid:box a vault:Device, zorg:CloudHost ; vault:deviceId "box" .
+vid:note4c a vault:Device, zorg:Phone ; vault:deviceId "note4c" .
+vid:s24 a vault:Device, zorg:Phone ; vault:deviceId "s24" .
+vid:guest a vault:Device, zorg:ZorgMember ; vault:deviceId "guest" .
+
+vid:zone-all a vault:SecurityZone ;
+    vault:zoneSlug "all" ;
+    vault:isUniversalZone true ;
+    vault:hidePathsFromNonMembers false .
+
+vid:zone-pawel a vault:SecurityZone ;
+    vault:zoneSlug "pawel" ;
+    vault:hidePathsFromNonMembers true ;
+    vault:hasMemberDevice vid:box, vid:note4c, vid:s24 .
+
+vid:rule-vault-root a vault:FolderVisibilityRule ;
+    vault:folderPrefix "" ;
+    vault:defaultAudience vid:zone-all ;
+    vault:allowWidening true .
+
+vid:rule-private a vault:FolderVisibilityRule ;
+    vault:folderPrefix "Private/" ;
+    vault:defaultAudience vid:zone-pawel ;
+    vault:allowWidening false .
+"#;
+
+fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const LOW: u16 = 22_000;
+    const SPAN: u16 = 8_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() * 197 % SPAN as u32) as u16;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = LOW + (start + n) % SPAN;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+struct Running {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Running {
+    async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+    }
+}
+
+async fn open_router(port: u16) -> zenoh::Session {
+    let cfg = net::router_config(&[format!("tcp/127.0.0.1:{port}")], &[]).unwrap();
+    zenoh::open(cfg).await.unwrap()
+}
+
+async fn open_client(port: u16) -> zenoh::Session {
+    let t = Instant::now();
+    loop {
+        let cfg = net::client_config(&[format!("tcp/127.0.0.1:{port}")]).unwrap();
+        match zenoh::open(cfg).await {
+            Ok(s) => return s,
+            Err(e) => assert!(t.elapsed() < T, "no router on {port}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn start_primary(
+    data: &Path,
+    primary_port: u16,
+    connect: Vec<String>,
+    transfer: TransferOpts,
+    standby_opts: StandbyOpts,
+) -> Running {
+    let (tx, rx) = watch::channel(false);
+    let opts = hub::HubOpts {
+        data_dir: data.to_path_buf(),
+        listen: vec![format!("tcp/127.0.0.1:{primary_port}")],
+        connect,
+        name: "primary".into(),
+        role: HubRole::Primary,
+        standby: standby_opts,
+        backup_config: None,
+        backup_interval: Duration::from_secs(3600),
+        backup_dry_run: true,
+        transfer,
+        host_doorbell: false,
+        policy_dir: None,
+    };
+    let task = tokio::spawn(async move {
+        hub::run(opts, Some(rx)).await.unwrap();
+    });
+    Running { stop: tx, task }
+}
+
+fn start_standby(
+    data: &Path,
+    router_port: u16,
+    transfer: TransferOpts,
+    standby_opts: StandbyOpts,
+) -> Running {
+    let (tx, rx) = watch::channel(false);
+    let opts = hub::HubOpts {
+        data_dir: data.to_path_buf(),
+        listen: vec![], // client mode — no --listen
+        connect: vec![format!("tcp/127.0.0.1:{router_port}")],
+        name: "note4c-standby".into(),
+        role: HubRole::Standby,
+        standby: standby_opts,
+        backup_config: None,
+        backup_interval: Duration::from_secs(3600),
+        backup_dry_run: true,
+        transfer,
+        host_doorbell: false,
+        policy_dir: None,
+    };
+    let task = tokio::spawn(async move {
+        hub::run(opts, Some(rx)).await.unwrap();
+    });
+    Running { stop: tx, task }
+}
+
+async fn wait_for<F, Fut>(label: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let t = Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < T, "timed out waiting for: {label}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase1_passive_replication_bootstrap_blobs_tombstones_and_restart() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("vault_events=debug,zenoh=warn")
+        .with_test_writer()
+        .try_init();
+    let tmp = tempfile::tempdir().unwrap();
+    let router_port = free_port();
+    let primary_port = free_port();
+    let _router = open_router(router_port).await;
+
+    let transfer = TransferOpts {
+        inline_max: 2048,
+        chunk_size: 4096,
+        chunk_timeout: Duration::from_secs(3),
+        ..Default::default()
+    };
+
+    // Pre-seed primary store with policy, a regular note, a private note,
+    // a tombstone, and a blob-sized note.
+    let primary_dir = tmp.path().join("primary");
+    {
+        let mut st =
+            HubStore::open_with(&primary_dir, transfer.inline_max, transfer.chunk_size).unwrap();
+        let pol_ev = NoteEvent::put(
+            "Ontology/instances/zones.ttl",
+            MINIMAL_POLICY_TTL.as_bytes().to_vec(),
+            "box",
+            1,
+            None,
+            1000,
+        );
+        assert!(st.offer(&pol_ev).unwrap());
+
+        let pub_ev = NoteEvent::put(
+            "Notes/hello.md",
+            b"hello world".to_vec(),
+            "box",
+            1,
+            None,
+            1001,
+        );
+        assert!(st.offer(&pub_ev).unwrap());
+
+        let priv_ev = NoteEvent::put(
+            "Private/secret.md",
+            b"top secret pawel note".to_vec(),
+            "box",
+            1,
+            None,
+            1002,
+        );
+        assert!(st.offer(&priv_ev).unwrap());
+
+        let tomb_ev = NoteEvent::delete("Notes/gone.md", "box", 2, None, 1003);
+        assert!(st.offer(&tomb_ev).unwrap());
+
+        // Blob-sized file (> 2048 B inline_max, multi-chunk at 4096 B).
+        let blob_bytes: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
+        let blob_ev = NoteEvent::put("Attachments/big.bin", blob_bytes, "box", 1, None, 1004);
+        assert!(st.offer(&blob_ev).unwrap());
+    }
+
+    let standby_opts = StandbyOpts {
+        replication_interval: Duration::from_secs(1),
+        query_timeout: Duration::from_secs(3),
+        ..Default::default()
+    };
+
+    let primary = start_primary(
+        &primary_dir,
+        primary_port,
+        vec![format!("tcp/127.0.0.1:{router_port}")],
+        transfer.clone(),
+        standby_opts.clone(),
+    );
+
+    let client = open_client(router_port).await;
+    wait_for("primary presence", || async {
+        presence::fetch_hub_presence(&client, "s24", Duration::from_secs(2))
+            .await
+            .is_some()
+    })
+    .await;
+
+    // Publish an ack on primary so we verify ack replication too.
+    let hello_sha = HubStore::open_with(&primary_dir, transfer.inline_max, transfer.chunk_size)
+        .unwrap()
+        .stamp("Notes/hello.md")
+        .unwrap()
+        .sha256
+        .clone();
+    ack::publish(
+        &client,
+        "s24",
+        &hello_sha,
+        &TransferAck::ok("Notes/hello.md", 11, 42),
+    )
+    .await
+    .unwrap();
+
+    // Start standby in client mode (no --listen).
+    let standby_dir = tmp.path().join("standby");
+    let standby = start_standby(
+        &standby_dir,
+        router_port,
+        transfer.clone(),
+        standby_opts.clone(),
+    );
+
+    // Wait for standby to finish Bootstrap -> Passive and write replica.json.
+    wait_for("standby passive + replica.json", || async {
+        let marker = ReplicaMarker::load(&standby_dir);
+        let status = standby::discover_replicas(&client, Duration::from_secs(2))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|r| r.hub == "note4c-standby");
+        marker.is_some_and(|m| m.policy_loaded && m.entry_count >= 5)
+            && status.is_some_and(|s| s.state == "passive" && !s.serving && s.policy_loaded)
+    })
+    .await;
+
+    // Verify standby replicated notes, private note (unfiltered!), tombstone,
+    // blob bytes, and acks.
+    {
+        let st =
+            HubStore::open_with(&standby_dir, transfer.inline_max, transfer.chunk_size).unwrap();
+        assert_eq!(st.stamp("Notes/hello.md").unwrap().version, 1);
+        assert_eq!(st.stamp("Private/secret.md").unwrap().version, 1);
+        assert!(st.stamp("Notes/gone.md").unwrap().deleted);
+        let big_stamp = st.stamp("Attachments/big.bin").unwrap();
+        assert!(st.blobs().has(&big_stamp.sha256), "blob bytes replicated");
+        let acks = vault_events::ack::AckStore::open(&standby_dir).unwrap();
+        assert!(
+            acks.confirmed(&hello_sha).iter().any(|r| r.device == "s24"),
+            "ack replicated"
+        );
+    }
+
+    // Verify passive standby does NOT answer vault/hub/index when primary is stopped!
+    // (In Phase 1, standby never promotes.)
+    standby.stop().await;
+
+    // While standby is down, publish a new note and a delete to primary.
+    let v2 = NoteEvent::put(
+        "Notes/missed.md",
+        b"while standby down".to_vec(),
+        "s24",
+        1,
+        None,
+        2000,
+    );
+    net::publish(&client, &v2).await.unwrap();
+    let del = NoteEvent::delete("Notes/hello.md", "s24", 2, Some(hello_sha), 2001);
+    net::publish(&client, &del).await.unwrap();
+
+    wait_for("primary stores missed + delete", || async {
+        let idx = net::fetch_index(&client, "s24", Duration::from_secs(2))
+            .await
+            .ok()
+            .flatten();
+        idx.is_some_and(|i| {
+            i.stamps.iter().any(|s| s.path == "Notes/missed.md")
+                && i.stamps
+                    .iter()
+                    .any(|s| s.path == "Notes/hello.md" && s.deleted)
+        })
+    })
+    .await;
+
+    // Restart standby; it must catch up both the missed note and the tombstone.
+    let standby2 = start_standby(&standby_dir, router_port, transfer.clone(), standby_opts);
+    wait_for("standby catches up after restart", || async {
+        let replicas = standby::discover_replicas(&client, Duration::from_secs(2))
+            .await
+            .unwrap_or_default();
+        replicas.into_iter().any(|r| {
+            r.hub == "note4c-standby"
+                && r.state == "passive"
+                && r.stamps.iter().any(|s| s.path == "Notes/missed.md")
+                && r.stamps
+                    .iter()
+                    .any(|s| s.path == "Notes/hello.md" && s.deleted)
+        })
+    })
+    .await;
+
+    // Stop primary; verify passive standby does not answer vault/hub/index.
+    primary.stop().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let idx = net::fetch_index(&client, "s24", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(
+        idx.is_none(),
+        "Phase 1 passive standby must not answer index"
+    );
+
+    standby2.stop().await;
+    client.close().await.unwrap();
+}

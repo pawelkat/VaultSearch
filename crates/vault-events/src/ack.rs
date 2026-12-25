@@ -247,6 +247,44 @@ impl AckStore {
             .unwrap_or_default()
     }
 
+    /// Clone the entire receipt map for hub-to-hub replication.
+    pub fn snapshot(&self) -> BTreeMap<String, BTreeMap<String, AckReceipt>> {
+        self.by_sha.clone()
+    }
+
+    /// Union `other` receipts into this store. Prefers `Ok` over `Fail`,
+    /// then newer `received_ms`. Returns the number of receipts inserted or updated.
+    pub fn merge(
+        &mut self,
+        other: &BTreeMap<String, BTreeMap<String, AckReceipt>>,
+    ) -> io::Result<usize> {
+        let mut changed = 0usize;
+        for (raw_sha, devices) in other {
+            let Some(sha) = normalize_sha256(raw_sha) else {
+                continue;
+            };
+            let entry = self.by_sha.entry(sha).or_default();
+            for (dev, receipt) in devices {
+                let take = match entry.get(dev) {
+                    None => true,
+                    Some(cur) => match (cur.status, receipt.status) {
+                        (AckStatus::Fail, AckStatus::Ok) => true,
+                        (AckStatus::Ok, AckStatus::Fail) => false,
+                        _ => receipt.received_ms > cur.received_ms,
+                    },
+                };
+                if take {
+                    entry.insert(dev.clone(), receipt.clone());
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     fn save(&self) -> io::Result<()> {
         if let Some(d) = self.file.parent() {
             fs::create_dir_all(d)?;
@@ -358,5 +396,39 @@ mod tests {
         let got: Vec<_> = s.confirmed(&sha).into_iter().map(|r| r.device).collect();
         assert_eq!(got, vec!["box", "s24", "towerx"]);
         assert_eq!(s.confirmed(&other).len(), 1);
+    }
+    #[test]
+    fn merge_unions_and_prefers_ok_or_newer() {
+        let t = tempfile::tempdir().unwrap();
+        let sha = "a".repeat(64);
+        let mut a = AckStore::open(t.path()).unwrap();
+        a.record(
+            &sha,
+            AckReceipt::from_ack(
+                "s24".to_string(),
+                &TransferAck::fail("a.md", 10, 5, "net"),
+                100,
+            ),
+        )
+        .unwrap();
+
+        let mut other: BTreeMap<String, BTreeMap<String, AckReceipt>> = BTreeMap::new();
+        let mut devs: BTreeMap<String, AckReceipt> = BTreeMap::new();
+        devs.insert(
+            "s24".into(),
+            AckReceipt::from_ack("s24".to_string(), &TransferAck::ok("a.md", 10, 8), 90),
+        );
+        devs.insert(
+            "box".into(),
+            AckReceipt::from_ack("box".to_string(), &TransferAck::ok("a.md", 10, 4), 110),
+        );
+        other.insert(sha.clone(), devs);
+
+        let changed = a.merge(&other).unwrap();
+        assert_eq!(changed, 2);
+        let ok = a.confirmed(&sha);
+        assert_eq!(ok.len(), 2);
+        // Merging again is idempotent.
+        assert_eq!(a.merge(&other).unwrap(), 0);
     }
 }

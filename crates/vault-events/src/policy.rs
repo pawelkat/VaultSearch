@@ -452,6 +452,73 @@ impl Policy {
         })
     }
 
+    /// Strict variant of [`Self::load_from_dir`]: returns `Ok(None)` when no
+    /// policy Turtle files exist, `Ok(Some((policy, file_count)))` when loaded,
+    /// or `Err` on parse failure. Never silently falls back to allow-all.
+    pub fn load_from_dir_strict(ontology_dir: &Path) -> Result<Option<(Self, usize)>, PolicyError> {
+        if !ontology_dir.is_dir() {
+            return Ok(None);
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        collect_ttl_files(&ontology_dir.join("instances"), &mut files);
+        let zorg_ttl = ontology_dir.join("ontology").join("zorg.ttl");
+        if zorg_ttl.is_file() {
+            if let Ok(text) = fs::read_to_string(&zorg_ttl) {
+                files.push((zorg_ttl.display().to_string(), text));
+            }
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let count = files.len();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        Ok(Some((Self::from_turtle_sources(&refs)?, count)))
+    }
+
+    /// Strict variant of [`Self::load_from_store`]: returns `Ok(None)` when no
+    /// live policy files are stored yet, `Ok(Some((policy, file_count)))` when
+    /// loaded cleanly, or `Err` on parse failure. Never falls back to allow-all.
+    pub fn load_from_store_strict(store: &HubStore) -> Result<Option<(Self, usize)>, PolicyError> {
+        let mut paths: Vec<String> = store
+            .stamps()
+            .filter(|st| !st.deleted && is_policy_path(&st.path))
+            .map(|st| st.path.clone())
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        for p in paths {
+            if let Ok(Some(ev)) = store.get(&p) {
+                let bytes = if let Some(c) = ev.content {
+                    Some(c)
+                } else if ev.is_blob_ref() {
+                    fs::read(store.blobs().path(&ev.stamp.sha256)).ok()
+                } else {
+                    None
+                };
+                if let Some(b) = bytes {
+                    if let Ok(text) = String::from_utf8(b) {
+                        files.push((p, text));
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let count = files.len();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        Ok(Some((Self::from_turtle_sources(&refs)?, count)))
+    }
+
     /// Load policy from an `Ontology/` directory on disk. Missing directory
     /// or missing files fall back to [`Policy::allow_all`].
     pub fn load_from_dir(ontology_dir: &Path) -> Result<Self, PolicyError> {

@@ -148,6 +148,59 @@ impl History {
         }
         Ok(out)
     }
+
+    /// Merge history entries for `path` (oldest first or newest first),
+    /// skipping any entry already present by `(version, ts_ms, origin, sha256, deleted)`.
+    /// Returns the number of newly appended entries.
+    pub fn merge_entries(&self, path: &str, incoming: &[HistoryEntry]) -> io::Result<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let existing = self.query(path, 0)?;
+        let seen: std::collections::HashSet<(u64, u64, String, String, bool)> = existing
+            .iter()
+            .map(|e| {
+                (
+                    e.version,
+                    e.ts_ms,
+                    e.origin.clone(),
+                    e.sha256.clone(),
+                    e.deleted,
+                )
+            })
+            .collect();
+        let mut to_add: Vec<&HistoryEntry> = incoming
+            .iter()
+            .filter(|e| {
+                e.path == path
+                    && !seen.contains(&(
+                        e.version,
+                        e.ts_ms,
+                        e.origin.clone(),
+                        e.sha256.clone(),
+                        e.deleted,
+                    ))
+            })
+            .collect();
+        // Append in chronological order (oldest first).
+        to_add.sort_by_key(|e| (e.version, e.ts_ms, e.stored_ms));
+        let mut added = 0usize;
+        let mut added_keys = std::collections::HashSet::new();
+        for e in to_add {
+            let k = (
+                e.version,
+                e.ts_ms,
+                e.origin.clone(),
+                e.sha256.clone(),
+                e.deleted,
+            );
+            if added_keys.insert(k) {
+                self.append(e)?;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
 }
 
 /// Reply body of the hub's `vault/hub/history/<path>` queryable.
@@ -235,5 +288,26 @@ mod tests {
             .write_all(b"{not json \"path\"\n")
             .unwrap();
         assert_eq!(h.query("a.md", 1).unwrap()[0].version, 20);
+    }
+    #[test]
+    fn merge_entries_deduplicates_and_preserves_order() {
+        let t = tempfile::tempdir().unwrap();
+        let h = History::open(t.path());
+        let v1 = NoteEvent::put("a.md", b"1".to_vec(), "box", 1, None, 10);
+        let v2 = NoteEvent::put(
+            "a.md",
+            b"2".to_vec(),
+            "s24",
+            2,
+            Some(v1.stamp.sha256.clone()),
+            20,
+        );
+        let e1 = HistoryEntry::new(&v1, None, 100);
+        let e2 = HistoryEntry::new(&v2, Some(&v1.stamp), 200);
+        h.append(&e2).unwrap();
+        let added = h.merge_entries("a.md", &[e2.clone(), e1.clone()]).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(h.merge_entries("a.md", &[e2, e1]).unwrap(), 0);
+        assert_eq!(h.query("a.md", 0).unwrap().len(), 2);
     }
 }
