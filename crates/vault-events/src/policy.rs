@@ -1584,4 +1584,165 @@ Private plan"
             "Notes/plan (conflict towerx 2026-12-20).md"
         ));
     }
+
+    #[test]
+    fn partitioned_abox_instances_load_resolve_and_reload() {
+        assert!(is_policy_path("Ontology/instances/security.ttl"));
+        assert!(is_policy_path("Ontology/instances/shared/security.ttl"));
+        assert!(is_policy_path(
+            "Ontology/instances/zones/pawel/zorg-controlpaths.ttl"
+        ));
+        assert!(!is_policy_path("Ontology/instances/shared/readme.md"));
+
+        let security_ttl = r#"
+@prefix vault: <https://pawelkat.github.io/vault-ontology/ns#> .
+@prefix vid:   <https://pawelkat.github.io/vault-ontology/id/> .
+
+vid:zone-all a vault:SecurityZone ;
+    vault:zoneSlug "all" ;
+    vault:isUniversalZone true .
+
+vid:zone-pawel a vault:SecurityZone ;
+    vault:zoneSlug "pawel" ;
+    vault:hidePathsFromNonMembers true ;
+    vault:hasMemberDevice vid:s24, vid:box .
+
+vid:zone-simon-infra a vault:SecurityZone ;
+    vault:zoneSlug "simon-infra" ;
+    vault:hidePathsFromNonMembers true ;
+    vault:hasMemberDevice vid:desktop-sdf3lgo, vid:box .
+
+vid:rule-vault-root a vault:FolderVisibilityRule ;
+    vault:folderPrefix "" ;
+    vault:defaultAudience vid:zone-all ;
+    vault:allowWidening true .
+
+vid:rule-instances-zones-pawel a vault:FolderVisibilityRule ;
+    vault:folderPrefix "Ontology/instances/zones/pawel/" ;
+    vault:defaultAudience vid:zone-pawel ;
+    vault:allowWidening false .
+"#;
+        let devices_ttl = r#"
+@prefix vault: <https://pawelkat.github.io/vault-ontology/ns#> .
+@prefix vid:   <https://pawelkat.github.io/vault-ontology/id/> .
+
+vid:s24 a vault:Device ; vault:deviceId "s24" .
+vid:box a vault:Device ; vault:deviceId "box" .
+vid:desktop-sdf3lgo a vault:Device ; vault:deviceId "desktop-sdf3lgo" .
+"#;
+        let pawel_cp_ttl = r#"
+@prefix zorg: <https://pawelkat.github.io/vault-ontology/zorg#> .
+@prefix vid:  <https://pawelkat.github.io/vault-ontology/id/> .
+
+vid:control-s24-box a zorg:ControlPath ;
+    zorg:from vid:s24 ;
+    zorg:target vid:box .
+"#;
+
+        // 1) Directory loading from Ontology/instances/shared/ + Ontology/instances/zones/pawel/
+        let ont_dir = tempfile::tempdir().unwrap();
+        let shared = ont_dir.path().join("instances").join("shared");
+        let pawel_dir = ont_dir.path().join("instances").join("zones").join("pawel");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&pawel_dir).unwrap();
+        fs::write(shared.join("security.ttl"), security_ttl).unwrap();
+        fs::write(shared.join("devices.ttl"), devices_ttl).unwrap();
+        fs::write(pawel_dir.join("zorg-controlpaths.ttl"), pawel_cp_ttl).unwrap();
+
+        let (pol_dir, count) = Policy::load_from_dir_strict(ont_dir.path())
+            .unwrap()
+            .expect("policy loaded from partitioned dir");
+        assert_eq!(count, 3);
+
+        let shared_aud = pol_dir
+            .resolve_note("Ontology/instances/shared/devices.ttl", None)
+            .unwrap();
+        assert!(pol_dir.is_device_allowed("desktop-sdf3lgo", &shared_aud));
+        assert!(pol_dir.is_device_allowed("s24", &shared_aud));
+
+        let pawel_aud = pol_dir
+            .resolve_note("Ontology/instances/zones/pawel/zorg-controlpaths.ttl", None)
+            .unwrap();
+        assert!(pol_dir.is_device_allowed("s24", &pawel_aud));
+        assert!(!pol_dir.is_device_allowed("desktop-sdf3lgo", &pawel_aud));
+
+        let simon_aud = pol_dir
+            .resolve_note("Ontology/instances/zones/simon-infra/infra.ttl", None)
+            .unwrap();
+        assert!(pol_dir.is_device_allowed("desktop-sdf3lgo", &simon_aud));
+        assert!(!pol_dir.is_device_allowed("s24", &simon_aud));
+
+        // 2) HubStore loading + live reload when Ontology/instances/shared/security.ttl updates
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut store = HubStore::open(store_dir.path()).unwrap();
+        store
+            .offer(&NoteEvent::put(
+                "Ontology/instances/shared/security.ttl",
+                security_ttl.as_bytes().to_vec(),
+                "box",
+                1,
+                None,
+                10,
+            ))
+            .unwrap();
+        store
+            .offer(&NoteEvent::put(
+                "Ontology/instances/shared/devices.ttl",
+                devices_ttl.as_bytes().to_vec(),
+                "box",
+                1,
+                None,
+                11,
+            ))
+            .unwrap();
+        store
+            .offer(&NoteEvent::put(
+                "Ontology/instances/zones/pawel/zorg-controlpaths.ttl",
+                pawel_cp_ttl.as_bytes().to_vec(),
+                "box",
+                1,
+                None,
+                12,
+            ))
+            .unwrap();
+
+        let (pol_store, s_count) = Policy::load_from_store_strict(&store)
+            .unwrap()
+            .expect("policy loaded from partitioned store");
+        assert_eq!(s_count, 3);
+        let mut ha = HubAudiences::new(pol_store);
+        ha.rebuild_from_store(&store);
+        assert!(ha.is_allowed(
+            "s24",
+            "Ontology/instances/zones/pawel/zorg-controlpaths.ttl"
+        ));
+        assert!(!ha.is_allowed(
+            "desktop-sdf3lgo",
+            "Ontology/instances/zones/pawel/zorg-controlpaths.ttl"
+        ));
+
+        let extra_rule = r#"
+vid:rule-instances-zones-simon-infra a vault:FolderVisibilityRule ;
+    vault:folderPrefix "Ontology/instances/zones/simon-infra/" ;
+    vault:defaultAudience vid:zone-simon-infra ;
+    vault:allowWidening false .
+"#;
+        let updated_sec = format!("{security_ttl}\n{extra_rule}");
+        store
+            .offer(&NoteEvent::put(
+                "Ontology/instances/shared/security.ttl",
+                updated_sec.as_bytes().to_vec(),
+                "box",
+                2,
+                None,
+                20,
+            ))
+            .unwrap();
+        let (reloaded, _) = Policy::load_from_store_strict(&store)
+            .unwrap()
+            .expect("reloaded policy");
+        assert!(reloaded.rules.iter().any(|r| r.folder_prefix
+            == "Ontology/instances/zones/simon-infra/"
+            && !r.allow_widening));
+    }
 }
