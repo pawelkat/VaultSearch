@@ -81,8 +81,10 @@ pub mod cause {
     pub const CATCHUP_RELAY: &str = "catchup-relay";
     /// Found untracked by the first scan of a new agent state.
     pub const SEED: &str = "seed";
+    /// Pulled by the primary hub from a standby during failback reconciliation.
+    pub const STANDBY_RECONCILE: &str = "standby-reconcile";
 
-    pub const ALL: [&str; 9] = [
+    pub const ALL: [&str; 10] = [
         LOCAL_EDIT,
         EXTERNAL_EDIT,
         BISYNC_PULL,
@@ -92,6 +94,7 @@ pub mod cause {
         CATCHUP_REPUBLISH,
         CATCHUP_RELAY,
         SEED,
+        STANDBY_RECONCILE,
     ];
 }
 

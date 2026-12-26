@@ -110,6 +110,8 @@ fn start_hub_connecting(data: &Path, port: u16, connect: Vec<String>) -> Running
         listen: vec![format!("tcp/127.0.0.1:{port}")],
         connect,
         name: "test-hub".into(),
+        role: vault_events::standby::HubRole::Primary,
+        standby: vault_events::standby::StandbyOpts::default(),
         backup_config: None,
         backup_interval: Duration::from_secs(60),
         backup_dry_run: true,

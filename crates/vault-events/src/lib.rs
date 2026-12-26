@@ -29,6 +29,7 @@ pub mod key;
 pub mod net;
 pub mod policy;
 pub mod presence;
+pub mod standby;
 pub mod state;
 pub mod store;
 pub mod sync_status;

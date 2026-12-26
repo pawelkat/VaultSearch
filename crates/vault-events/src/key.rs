@@ -23,6 +23,10 @@ pub const HISTORY_WILDCARD: &str = "vault/hub/history/**";
 pub const ACCESS_PREFIX: &str = "vault/hub/access";
 /// Wildcard the hub declares for access-check queries.
 pub const ACCESS_WILDCARD: &str = "vault/hub/access/**";
+/// Prefix of hub-to-hub unfiltered replication endpoints.
+pub const REPLICA_PREFIX: &str = "vault/hub/replica";
+/// Wildcard over every hub's replication status endpoint.
+pub const REPLICA_WILDCARD: &str = "vault/hub/replica/*";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathError {
@@ -173,6 +177,103 @@ pub fn access_key_to_path(key: &str) -> Result<String, PathError> {
     key_to_path(&format!("{NOTES_PREFIX}{rest}"))
 }
 
+/// `vault/hub/replica/<hub>`
+pub fn replica_key(hub: &str) -> String {
+    format!("{REPLICA_PREFIX}/{}", crate::net::clean_device(Some(hub)))
+}
+
+/// `vault/hub/replica/<hub>/notes`
+pub fn replica_notes_prefix(hub: &str) -> String {
+    format!("{}/notes", replica_key(hub))
+}
+
+/// `vault/hub/replica/<hub>/notes/**`
+pub fn replica_notes_wildcard(hub: &str) -> String {
+    format!("{}/**", replica_notes_prefix(hub))
+}
+
+/// `vault/hub/replica/<hub>/notes/<path>` (same escaping as [`path_to_key`]).
+pub fn replica_note_key(hub: &str, path: &str) -> Result<String, PathError> {
+    let k = path_to_key(path)?;
+    Ok(format!(
+        "{}{}",
+        replica_notes_prefix(hub),
+        &k[NOTES_PREFIX.len()..]
+    ))
+}
+
+/// Inverse of [`replica_note_key`].
+pub fn replica_note_key_to_path(hub: &str, key: &str) -> Result<String, PathError> {
+    let prefix = replica_notes_prefix(hub);
+    let rest = key
+        .strip_prefix(&prefix)
+        .filter(|r| r.starts_with('/'))
+        .ok_or(PathError::NotANoteKey)?;
+    key_to_path(&format!("{NOTES_PREFIX}{rest}"))
+}
+
+/// `vault/hub/replica/<hub>/history`
+pub fn replica_history_prefix(hub: &str) -> String {
+    format!("{}/history", replica_key(hub))
+}
+
+/// `vault/hub/replica/<hub>/history/**`
+pub fn replica_history_wildcard(hub: &str) -> String {
+    format!("{}/**", replica_history_prefix(hub))
+}
+
+/// `vault/hub/replica/<hub>/history/<path>`
+pub fn replica_history_key(hub: &str, path: &str) -> Result<String, PathError> {
+    let k = path_to_key(path)?;
+    Ok(format!(
+        "{}{}",
+        replica_history_prefix(hub),
+        &k[NOTES_PREFIX.len()..]
+    ))
+}
+
+/// Inverse of [`replica_history_key`].
+pub fn replica_history_key_to_path(hub: &str, key: &str) -> Result<String, PathError> {
+    let prefix = replica_history_prefix(hub);
+    let rest = key
+        .strip_prefix(&prefix)
+        .filter(|r| r.starts_with('/'))
+        .ok_or(PathError::NotANoteKey)?;
+    key_to_path(&format!("{NOTES_PREFIX}{rest}"))
+}
+
+/// `vault/hub/replica/<hub>/acks`
+pub fn replica_acks_key(hub: &str) -> String {
+    format!("{}/acks", replica_key(hub))
+}
+
+/// `vault/hub/replica/<hub>/blob`
+pub fn replica_blob_prefix(hub: &str) -> String {
+    format!("{}/blob", replica_key(hub))
+}
+
+/// `vault/hub/replica/<hub>/blob/**`
+pub fn replica_blob_wildcard(hub: &str) -> String {
+    format!("{}/**", replica_blob_prefix(hub))
+}
+
+/// `vault/hub/replica/<hub>/blob/<sha256>/<chunk>`
+pub fn replica_blob_key(hub: &str, sha256: &str, chunk: u64) -> String {
+    format!("{}/{sha256}/{chunk}", replica_blob_prefix(hub))
+}
+
+/// Inverse of [`replica_blob_key`]: `(sha256, chunk_index)`.
+pub fn parse_replica_blob_key(hub: &str, key: &str) -> Option<(String, u64)> {
+    let prefix = replica_blob_prefix(hub);
+    let rest = key.strip_prefix(&prefix)?.strip_prefix('/')?;
+    let (sha, idx) = rest.split_once('/')?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let idx: u64 = idx.parse().ok()?;
+    Some((sha.to_ascii_lowercase(), idx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +341,35 @@ mod tests {
         );
         assert!(rel_from_fs(root, Path::new("/w/a.md")).is_err());
         assert!(rel_from_fs(root, Path::new("/v")).is_err());
+    }
+
+    #[test]
+    fn replica_keys_roundtrip() {
+        let hub = "note4c-standby";
+        assert_eq!(replica_key(hub), "vault/hub/replica/note4c-standby");
+        assert_eq!(
+            replica_acks_key(hub),
+            "vault/hub/replica/note4c-standby/acks"
+        );
+        for p in ["Daily/2026-12-25.md", "Notes/C# and $HOME ?*%.md", "a"] {
+            let nk = replica_note_key(hub, p).unwrap();
+            KeyExpr::try_from(nk.clone()).unwrap();
+            assert_eq!(replica_note_key_to_path(hub, &nk).unwrap(), p);
+            let hk = replica_history_key(hub, p).unwrap();
+            KeyExpr::try_from(hk.clone()).unwrap();
+            assert_eq!(replica_history_key_to_path(hub, &hk).unwrap(), p);
+        }
+        assert!(replica_note_key_to_path(hub, "vault/hub/replica/other/notes/a.md").is_err());
+        assert!(
+            replica_note_key_to_path(hub, "vault/hub/replica/note4c-standby/notes/..%2Fx").is_err()
+        );
+        let sha = "a".repeat(64);
+        let bk = replica_blob_key(hub, &sha, 7);
+        KeyExpr::try_from(bk.clone()).unwrap();
+        assert_eq!(parse_replica_blob_key(hub, &bk), Some((sha, 7)));
+        assert_eq!(
+            parse_replica_blob_key(hub, "vault/hub/replica/note4c-standby/blob/short/0"),
+            None
+        );
     }
 }

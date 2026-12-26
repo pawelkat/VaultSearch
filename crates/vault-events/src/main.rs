@@ -145,8 +145,9 @@ enum Cmd {
         /// Storage directory (default ~/.local/share/vault-events/hub).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Zenoh listen endpoint(s).
-        #[arg(long, default_values_t = [format!("tcp/0.0.0.0:{}", net::DEFAULT_PORT)])]
+        /// Zenoh listen endpoint(s). Defaults to tcp/0.0.0.0:7447 for --role primary;
+        /// omitted by default for --role standby (runs in Zenoh client mode).
+        #[arg(long)]
         listen: Vec<String>,
         /// Other routers to link to (e.g. tcp/note4.<tailnet>.ts.net:7447).
         #[arg(long)]
@@ -154,6 +155,24 @@ enum Cmd {
         /// Name shown in catch-up replies.
         #[arg(long, default_value = "box")]
         name: String,
+        /// Fixed hub role: primary (default) or standby.
+        #[arg(long, value_enum, default_value_t = vault_events::standby::HubRole::Primary)]
+        role: vault_events::standby::HubRole,
+        /// Seconds between periodic standby replication passes.
+        #[arg(long, default_value_t = 60)]
+        replication_interval: u64,
+        /// Seconds primary must be absent before standby promotes (default 45).
+        #[arg(long, default_value_t = 45)]
+        promote_grace_secs: u64,
+        /// Seconds after demotion before standby may promote again (default 120).
+        #[arg(long, default_value_t = 120)]
+        promote_cooldown_secs: u64,
+        /// Max age in seconds of last replication pass when not mirroring (default 600).
+        #[arg(long, default_value_t = 600)]
+        stale_limit_secs: u64,
+        /// Bounded seconds primary waits at startup to reconcile from a standby (default 60).
+        #[arg(long, default_value_t = 60)]
+        reconcile_wait_secs: u64,
         /// vault-rclone config.env; enables `vault-rclone backup` after
         /// stored changes. Off unless given.
         #[arg(long)]
@@ -593,9 +612,15 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
     match cli.cmd {
         Cmd::Hub {
             data_dir,
-            listen,
+            mut listen,
             connect,
             name,
+            role,
+            replication_interval,
+            promote_grace_secs,
+            promote_cooldown_secs,
+            stale_limit_secs,
+            reconcile_wait_secs,
             backup_config,
             backup_interval,
             backup_dry_run,
@@ -603,11 +628,24 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             chunk_size,
             policy_dir,
         } => {
+            if listen.is_empty() && role == vault_events::standby::HubRole::Primary {
+                listen.push(format!("tcp/0.0.0.0:{}", net::DEFAULT_PORT));
+            }
+            let standby = vault_events::standby::StandbyOpts {
+                replication_interval: Duration::from_secs(replication_interval),
+                promote_grace: Duration::from_secs(promote_grace_secs),
+                promote_cooldown: Duration::from_secs(promote_cooldown_secs),
+                stale_limit: Duration::from_secs(stale_limit_secs),
+                reconcile_wait: Duration::from_secs(reconcile_wait_secs),
+                ..Default::default()
+            };
             let opts = hub::HubOpts {
                 data_dir: data_dir.unwrap_or_else(|| default_share().join("hub")),
                 listen,
                 connect,
                 name,
+                role,
+                standby,
                 backup_config,
                 backup_interval: Duration::from_secs(backup_interval),
                 backup_dry_run,
