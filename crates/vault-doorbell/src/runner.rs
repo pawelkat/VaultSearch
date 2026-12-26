@@ -20,7 +20,7 @@
 //! stdout it had printed, as a [`RunError::Partial`]).
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,7 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 
 use crate::grok_io::{StderrTail, StreamOut, HEADLESS_REFUSAL};
+use crate::profile::{load_and_merge, PermissionProfile, ProfileConfig, ProfileDelivery};
 
 pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>;
 
@@ -40,6 +41,7 @@ pub type BoxFut = Pin<Box<dyn Future<Output = Result<String, RunError>> + Send>>
 pub struct Ended {
     pub result: Result<String, RunError>,
     pub grok_session: Option<String>,
+    pub permission_profile: Option<String>,
 }
 
 /// Request fields that decide the grok turn budget. Qwen ignores them.
@@ -94,6 +96,8 @@ pub enum Runner {
         /// What an approved trusted run may do.
         permission: GrokPermission,
         exec: GrokExec,
+        /// Optional named TOML permission profile (host-local config).
+        profile: Option<ProfileConfig>,
     },
     /// List or switch the one llama-server model. See [`crate::llama`].
     LlamaSwitch(Arc<crate::llama::LlamaSwitch>),
@@ -173,6 +177,7 @@ impl Runner {
                 Ended {
                     result,
                     grok_session: None,
+                    permission_profile: None,
                 }
             }
             Runner::GrokCli {
@@ -184,6 +189,7 @@ impl Runner {
                 allow_rules,
                 permission,
                 exec,
+                profile,
             } => {
                 let scoped = turns.approved == Some(true)
                     && trusted_senders.iter().any(|sender| sender == turns.from);
@@ -205,6 +211,7 @@ impl Runner {
                         dirs: allow_dirs,
                         rules: allow_rules,
                         permission: *permission,
+                        profile: profile.as_ref(),
                     },
                     *exec,
                 )
@@ -215,6 +222,7 @@ impl Runner {
             Runner::LlamaSwitch(switch) => Ended {
                 result: switch.run(body, turns.approved, turns.from).await,
                 grok_session: None,
+                permission_profile: None,
             },
             Runner::Func(f) => {
                 let result = match tokio::time::timeout(timeout, f(body.to_string(), timeout)).await
@@ -225,6 +233,7 @@ impl Runner {
                 Ended {
                     result,
                     grok_session: None,
+                    permission_profile: None,
                 }
             }
         }
@@ -321,6 +330,22 @@ async fn qwen_proxy(base_url: &str, body: &str) -> Result<String, RunError> {
     }
 }
 
+/// Materialized profile state for one `grok` job.
+struct ActiveProfile {
+    merged: PermissionProfile,
+    delivery: ProfileDelivery,
+    /// Temp TOML file when `delivery == ProfileDelivery::ConfigPath`.
+    temp_config_path: Option<PathBuf>,
+}
+
+impl Drop for ActiveProfile {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_config_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn grok_cli(
     bin: &str,
@@ -337,18 +362,60 @@ async fn grok_cli(
         return Ended {
             result: Err(RunError::Failed("grok workdir is not a directory")),
             grok_session: None,
+            permission_profile: None,
         };
     }
+    // Load and validate the named permission profile before acquiring the
+    // child lock or starting grok, so a missing or unsafe profile fails
+    // immediately as Rejected.
+    let active_profile = if scoped && allow.permission == GrokPermission::Restricted {
+        if let Some(cfg) = allow.profile {
+            let merged = match load_and_merge(cfg, allow.dirs, allow.rules) {
+                Ok(profile) => profile,
+                Err(reason) => {
+                    return Ended {
+                        result: Err(RunError::Rejected(reason)),
+                        grok_session: None,
+                        permission_profile: None,
+                    };
+                }
+            };
+            Some(ActiveProfile {
+                merged,
+                delivery: cfg.delivery,
+                temp_config_path: None,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // One grok child at a time in this process: the job, a resume and the
     // startup diagnostics never overlap, so they cannot contend on ~/.grok.
     // The deadline starts after the lock is held.
     let _one_at_a_time = lock_grok().await;
+    let mut active_profile = active_profile;
+    if let Some(profile) = active_profile.as_mut() {
+        if let Err(reason) = materialize_profile(profile, dir) {
+            return Ended {
+                result: Err(RunError::Failed(reason)),
+                grok_session: None,
+                permission_profile: Some(profile.merged.name.clone()),
+            };
+        }
+    }
+    let profile_name = active_profile.as_ref().map(|p| p.merged.name.clone());
+    let require_completion = active_profile.is_some();
+
     let session_id = match new_session_id() {
         Ok(id) => id,
         Err(err) => {
             return Ended {
                 result: Err(err),
                 grok_session: None,
+                permission_profile: profile_name,
             };
         }
     };
@@ -361,6 +428,7 @@ async fn grok_cli(
         return Ended {
             result: Err(RunError::Failed("could not write the grok prompt")),
             grok_session: None,
+            permission_profile: profile_name,
         };
     }
     let started = std::time::Instant::now();
@@ -368,10 +436,13 @@ async fn grok_cli(
         bin,
         workdir: dir,
         prompt: &path,
+        prompt_body: body,
         max_turns,
         timeout,
         scoped,
         allow,
+        active_profile: active_profile.as_ref(),
+        require_completion,
         session_id: &session_id,
         resume: false,
         exec,
@@ -394,17 +465,20 @@ async fn grok_cli(
     // the refusal line comes from grok's own stderr.
     let follow_up = recovery_prompt(&refusal);
     let path2 = path.with_extension("recover.txt");
-    if std::fs::write(&path2, follow_up).is_err() {
+    if std::fs::write(&path2, &follow_up).is_err() {
         return first;
     }
     let (second, _) = grok_cli_file(GrokChild {
         bin,
         workdir: dir,
         prompt: &path2,
+        prompt_body: &follow_up,
         max_turns: max_turns.min(RECOVERY_TURNS),
         timeout: left,
         scoped,
         allow,
+        active_profile: active_profile.as_ref(),
+        require_completion: false,
         session_id: &session_id,
         resume: true,
         exec,
@@ -412,6 +486,32 @@ async fn grok_cli(
     .await;
     let _ = std::fs::remove_file(&path2);
     merge_recovery(first, second)
+}
+
+fn materialize_profile(profile: &mut ActiveProfile, workdir: &Path) -> Result<(), &'static str> {
+    match profile.delivery {
+        ProfileDelivery::CliFlags => Ok(()),
+        ProfileDelivery::ConfigPath => {
+            let toml = profile.merged.render_toml()?;
+            let path = std::env::temp_dir().join(format!(
+                "vault-doorbell-profile-{}-{}.toml",
+                std::process::id(),
+                now_nonce()
+            ));
+            std::fs::write(&path, toml).map_err(|_| "could not write permission profile config")?;
+            profile.temp_config_path = Some(path);
+            Ok(())
+        }
+        ProfileDelivery::WorkdirTrust => {
+            let toml = profile.merged.render_toml()?;
+            let grok_dir = workdir.join(".grok");
+            std::fs::create_dir_all(&grok_dir)
+                .map_err(|_| "could not create workdir .grok directory")?;
+            std::fs::write(grok_dir.join("config.toml"), toml)
+                .map_err(|_| "could not write workdir .grok/config.toml")?;
+            Ok(())
+        }
+    }
 }
 
 /// Turn budget for the one follow-up after a refusal.
@@ -424,7 +524,8 @@ fn recovery_prompt(refusal: &str) -> String {
          Do not retry it, and do not work around it with another tool, path or command. \
          If you are working from a vault task note, set its status to blocked and write \
          into its ## Result the step and the exact command that was refused, plus what \
-         was already done. Then reply with a short summary."
+         was already done. Then reply with a short summary and end with a final line:\n\
+         DOORBELL_STATUS: blocked"
     )
 }
 
@@ -453,6 +554,7 @@ fn merge_recovery(first: Ended, second: Ended) -> Ended {
             text,
         }),
         grok_session: first.grok_session,
+        permission_profile: first.permission_profile,
     }
 }
 
@@ -466,27 +568,18 @@ fn new_session_id() -> Result<String, RunError> {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
     ))
 }
 
-/// Argv after the grok binary. The prompt file path is included. The
-/// prompt body is not. Stream output is always `stream-json`. `plain` is
+/// `grok` arguments for one run. The prompt is always passed by file,
+/// never as an argument, so it does not show up in `ps`.
+///
+/// `stream_json` is true in production (`--output-format stream-json`). `plain` is
 /// the only other format, and only when the host set that output mode.
 #[allow(clippy::too_many_arguments)]
 fn grok_argv(
@@ -496,6 +589,7 @@ fn grok_argv(
     session_id: &str,
     scoped: bool,
     allow: GrokAllow<'_>,
+    active_profile: Option<&ActiveProfile>,
     resume: bool,
     stream_json: bool,
 ) -> Vec<String> {
@@ -522,9 +616,32 @@ fn grok_argv(
         max_turns.max(1).to_string(),
     ];
     if scoped && allow.permission == GrokPermission::Restricted {
-        for rule in approved_allow_rules(allow.dirs, allow.rules) {
-            args.push("--allow".into());
-            args.push(rule);
+        match active_profile {
+            Some(profile) => match profile.delivery {
+                ProfileDelivery::CliFlags => {
+                    for rule in &profile.merged.allow {
+                        args.push("--allow".into());
+                        args.push(rule.clone());
+                    }
+                    for rule in &profile.merged.deny {
+                        args.push("--deny".into());
+                        args.push(rule.clone());
+                    }
+                }
+                ProfileDelivery::ConfigPath => {
+                    // Rules are passed via GROK_CONFIG_PATH env var on the child.
+                }
+                ProfileDelivery::WorkdirTrust => {
+                    // Rules are materialized in <workdir>/.grok/config.toml.
+                    args.push("--trust".into());
+                }
+            },
+            None => {
+                for rule in approved_allow_rules(allow.dirs, allow.rules) {
+                    args.push("--allow".into());
+                    args.push(rule);
+                }
+            }
         }
     }
     args.push("--prompt-file".into());
@@ -560,16 +677,20 @@ struct GrokAllow<'a> {
     dirs: &'a [String],
     rules: &'a [String],
     permission: GrokPermission,
+    profile: Option<&'a ProfileConfig>,
 }
 
 struct GrokChild<'a> {
     bin: &'a str,
     workdir: &'a Path,
     prompt: &'a Path,
+    prompt_body: &'a str,
     max_turns: u32,
     timeout: Duration,
     scoped: bool,
     allow: GrokAllow<'a>,
+    active_profile: Option<&'a ActiveProfile>,
+    require_completion: bool,
     session_id: &'a str,
     /// Second call after a refusal. Uses `--resume` instead of `--session-id`.
     resume: bool,
@@ -604,14 +725,18 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         bin,
         workdir,
         prompt,
+        prompt_body,
         max_turns,
         timeout,
         scoped,
         allow,
+        active_profile,
+        require_completion,
         session_id,
         resume,
         exec,
     } = child_spec;
+    let profile_name = active_profile.map(|p| p.merged.name.clone());
     let args = grok_argv(
         workdir,
         prompt,
@@ -619,6 +744,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         session_id,
         scoped,
         allow,
+        active_profile,
         resume,
         exec.stream_json,
     );
@@ -631,10 +757,18 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
         // The worker's own log level (RUST_LOG=info) must not reach grok:
         // at info grok logs whole requests to stderr, megabytes of it.
         .env_remove("RUST_LOG")
+        // Never inherit an ambient GROK_CONFIG_PATH into unapproved or
+        // non-ConfigPath runs.
+        .env_remove("GROK_CONFIG_PATH")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if scoped && allow.permission == GrokPermission::Restricted {
+        if let Some(config_path) = active_profile.and_then(|p| p.temp_config_path.as_ref()) {
+            command.env("GROK_CONFIG_PATH", config_path);
+        }
+    }
     detach_from_terminal(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -642,6 +776,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
             return Ended {
                 result: Err(RunError::Failed("could not start grok")),
                 grok_session: None,
+                permission_profile: profile_name,
             };
         }
     };
@@ -653,6 +788,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
             return Ended {
                 result: Err(RunError::Failed("could not read grok output")),
                 grok_session: sid(),
+                permission_profile: profile_name,
             };
         }
     };
@@ -683,12 +819,14 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
     // Set once grok has written its `result` line.
     let mut finish_at: Option<tokio::time::Instant> = None;
     let mut stdout_open = true;
+    let mut search_roots: Vec<&Path> = allow.dirs.iter().map(Path::new).collect();
+    search_roots.push(workdir);
     let status = loop {
         tokio::select! {
             () = &mut deadline => {
                 drain.abort();
                 kill_child(&mut child).await;
-                return timed_out(&out.text(), &err_shared, session_id);
+                return timed_out(&out.text(), &err_shared, session_id, profile_name);
             }
             () = async {
                 match finish_at {
@@ -710,7 +848,17 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
                 *refusal = tail.refusal();
                 let decision = tail.decision_text();
                 drop(tail);
-                return finish_grok(success, out.text(), &decision, session_id);
+                let text = out.text();
+                let completion = detect_completion_status(&text, prompt_body, &search_roots);
+                return finish_grok(
+                    success,
+                    text,
+                    &decision,
+                    session_id,
+                    completion,
+                    require_completion,
+                    profile_name,
+                );
             }
             read = stdout.read(&mut tmp), if stdout_open => {
                 match read {
@@ -726,6 +874,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
                             return Ended {
                                 result: Err(RunError::Failed("grok output is too large")),
                                 grok_session: sid(),
+                                permission_profile: profile_name,
                             };
                         }
                         if just_finished {
@@ -738,6 +887,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
                         return Ended {
                             result: Err(RunError::Failed("could not read grok output")),
                             grok_session: sid(),
+                            permission_profile: profile_name,
                         };
                     }
                 }
@@ -750,6 +900,7 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
                         return Ended {
                             result: Err(RunError::Failed("could not wait for grok")),
                             grok_session: sid(),
+                            permission_profile: profile_name,
                         };
                     }
                 }
@@ -761,10 +912,89 @@ async fn grok_cli_run(child_spec: GrokChild<'_>, refusal: &mut Option<String>) -
     *refusal = tail.refusal();
     let decision = tail.decision_text();
     drop(tail);
-    finish_grok(status.success(), out.text(), &decision, session_id)
+    let text = out.text();
+    let completion = detect_completion_status(&text, prompt_body, &search_roots);
+    finish_grok(
+        status.success(),
+        text,
+        &decision,
+        session_id,
+        completion,
+        require_completion,
+        profile_name,
+    )
 }
 
-fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> Ended {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionStatus {
+    Done,
+    Blocked,
+    Missing,
+}
+
+fn detect_completion_status(
+    text: &str,
+    prompt_body: &str,
+    search_roots: &[&Path],
+) -> CompletionStatus {
+    if let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+        if let Some(rest) = last.trim().strip_prefix("DOORBELL_STATUS:") {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "done" => return CompletionStatus::Done,
+                "blocked" => return CompletionStatus::Blocked,
+                _ => {}
+            }
+        }
+    }
+    for token in prompt_body.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':'
+            )
+        });
+        if !cleaned.ends_with(".md") || cleaned.contains("..") {
+            continue;
+        }
+        let candidate = Path::new(cleaned);
+        let resolved = if candidate.is_absolute() {
+            candidate.is_file().then(|| candidate.to_path_buf())
+        } else {
+            search_roots
+                .iter()
+                .map(|root| root.join(candidate))
+                .find(|p| p.is_file())
+        };
+        let Some(path) = resolved else {
+            continue;
+        };
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(fm) = crate::notes::frontmatter(&content) else {
+            continue;
+        };
+        let Some(status) = fm.get("status").and_then(Value::as_str) else {
+            continue;
+        };
+        match status.trim().to_ascii_lowercase().as_str() {
+            "done" => return CompletionStatus::Done,
+            "blocked" => return CompletionStatus::Blocked,
+            _ => {}
+        }
+    }
+    CompletionStatus::Missing
+}
+
+fn finish_grok(
+    success: bool,
+    text: String,
+    stderr: &str,
+    session_id: &str,
+    completion: CompletionStatus,
+    require_completion: bool,
+    permission_profile: Option<String>,
+) -> Ended {
     let grok_session = Some(session_id.to_string());
     if stderr.contains(HEADLESS_REFUSAL) {
         let result = if text.is_empty() {
@@ -778,6 +1008,7 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
         return Ended {
             result,
             grok_session,
+            permission_profile,
         };
     }
     if !success {
@@ -790,7 +1021,25 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
             );
         }
     }
-    let result = if success && !text.is_empty() {
+    let result = if success && completion == CompletionStatus::Blocked {
+        if text.is_empty() {
+            Err(RunError::Failed("blocked"))
+        } else {
+            Err(RunError::Partial {
+                reason: "blocked",
+                text,
+            })
+        }
+    } else if success && require_completion && completion == CompletionStatus::Missing {
+        if text.is_empty() {
+            Err(RunError::Failed("grok returned no message"))
+        } else {
+            Err(RunError::Partial {
+                reason: "no completion status",
+                text,
+            })
+        }
+    } else if success && !text.is_empty() {
         Ok(text)
     } else if !text.is_empty() {
         Err(RunError::Partial {
@@ -805,6 +1054,7 @@ fn finish_grok(success: bool, text: String, stderr: &str, session_id: &str) -> E
     Ended {
         result,
         grok_session,
+        permission_profile,
     }
 }
 
@@ -827,22 +1077,26 @@ pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 fn detach_from_terminal(_command: &mut tokio::process::Command) {}
 
-/// Last 400 characters of stderr, for a local log line. Not a callback reason.
 fn stderr_log_tail(stderr: &str) -> String {
-    stderr
-        .trim()
-        .chars()
-        .rev()
-        .take(400)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let keep = lines.len().saturating_sub(6);
+    let mut joined = lines[keep..].join(" | ");
+    if joined.len() > 600 {
+        joined.truncate(600);
+    }
+    joined
 }
 
-/// A deadline hit. The log keeps grok's stderr tail (local only). The
-/// callback gets the reason `timeout`, plus whatever answer text grok had.
-fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id: &str) -> Ended {
+fn timed_out(
+    text: &str,
+    stderr: &Arc<std::sync::Mutex<StderrTail>>,
+    session_id: &str,
+    permission_profile: Option<String>,
+) -> Ended {
     let (tail, total) = {
         let t = stderr.lock().unwrap_or_else(|e| e.into_inner());
         (t.tail_text(), t.total)
@@ -867,6 +1121,7 @@ fn timed_out(text: &str, stderr: &Arc<std::sync::Mutex<StderrTail>>, session_id:
     Ended {
         result,
         grok_session: Some(session_id.to_string()),
+        permission_profile,
     }
 }
 
@@ -984,6 +1239,7 @@ mod tests {
             allow_rules: vec!["Bash(timedatectl*)".into()],
             permission: GrokPermission::Restricted,
             exec: GrokExec::default(),
+            profile: None,
         };
         let ended = runner
             .run_job(
@@ -1056,6 +1312,7 @@ mod tests {
             ],
             permission: GrokPermission::Restricted,
             exec: GrokExec::default(),
+            profile: None,
         };
         let ended = runner
             .run_job(
@@ -1131,6 +1388,7 @@ mod tests {
                 dirs: &[],
                 rules: &[],
                 permission: GrokPermission::Restricted,
+                profile: None,
             },
             GrokExec::default(),
         )
@@ -1166,6 +1424,7 @@ mod tests {
                 dirs: &[],
                 rules: &[],
                 permission: GrokPermission::Restricted,
+                profile: None,
             },
             GrokExec::default(),
         )
@@ -1191,6 +1450,7 @@ mod tests {
                 dirs: &[],
                 rules: &[],
                 permission: GrokPermission::Restricted,
+                profile: None,
             },
             GrokExec::default(),
         )
@@ -1209,6 +1469,7 @@ mod tests {
                 dirs: &[],
                 rules: &[],
                 permission: GrokPermission::Restricted,
+                profile: None,
             },
             GrokExec::default(),
         )
@@ -1227,6 +1488,7 @@ mod tests {
                 dirs: &[],
                 rules: &[],
                 permission: GrokPermission::Restricted,
+                profile: None,
             },
             GrokExec::default(),
         )
@@ -1259,6 +1521,7 @@ mod tests {
             allow_rules: Vec::new(),
             permission: GrokPermission::Restricted,
             exec: GrokExec::default(),
+            profile: None,
         };
         let err = runner
             .run("ping", Duration::from_millis(500))
@@ -1300,6 +1563,7 @@ mod tests {
             allow_rules: vec!["Bash(timedatectl*)".into()],
             permission,
             exec: GrokExec::default(),
+            profile: None,
         }
     }
 
@@ -1322,6 +1586,7 @@ mod tests {
             allow_rules: Vec::new(),
             permission: GrokPermission::Restricted,
             exec: GrokExec::default(),
+            profile: None,
         }
     }
 
@@ -1631,6 +1896,7 @@ mod tests {
             allow_rules,
             permission,
             exec,
+            profile: None,
         }
     }
 
@@ -1869,5 +2135,291 @@ mod tests {
             .run_job("ping", Duration::from_secs(10), run_ctx())
             .await;
         assert_eq!(ended.result.unwrap(), "RUST_LOG=unset");
+    }
+
+    #[tokio::test]
+    async fn profile_missing_is_rejected_without_running_grok() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&profiles).unwrap();
+        let log = dir.path().join("calls.log");
+        let bin = logging_grok(dir.path(), &log);
+        let runner = Runner::GrokCli {
+            bin: bin.to_str().unwrap().into(),
+            workdir: work.to_str().unwrap().into(),
+            max_turns_approved: 10,
+            trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
+            exec: plain(),
+            profile: Some(ProfileConfig {
+                name: "does-not-exist".into(),
+                profiles_dir: profiles,
+                delivery: ProfileDelivery::CliFlags,
+            }),
+        };
+        let ended = runner
+            .run_job(
+                "do work",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            ended.result.unwrap_err(),
+            RunError::Rejected("permission profile not found")
+        );
+        assert!(ended.grok_session.is_none());
+        assert!(!log.exists(), "grok must not be spawned on missing profile");
+    }
+
+    #[tokio::test]
+    async fn profile_cli_flags_config_path_and_workdir_trust_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("base.toml"),
+            r#"
+[permission]
+allow = ["Read", "Bash(timedatectl*)"]
+deny = ["Bash(sudo*)", "Read(**/.ssh/**)"]
+"#,
+        )
+        .unwrap();
+        let inspect = script(
+            dir.path(),
+            "inspect-grok",
+            r#"#!/bin/sh
+echo "ARGV=$*"
+echo "GROK_CONFIG_PATH=${GROK_CONFIG_PATH:-}"
+if [ -n "${GROK_CONFIG_PATH:-}" ] && [ -f "$GROK_CONFIG_PATH" ]; then
+  echo "HAS_CONFIG_FILE=1"
+  grep -q 'timedatectl' "$GROK_CONFIG_PATH" && echo "CONFIG_HAS_ALLOW=1"
+  grep -q 'sudo' "$GROK_CONFIG_PATH" && echo "CONFIG_HAS_DENY=1"
+fi
+echo "DOORBELL_STATUS: done"
+"#,
+        );
+
+        // 1. CliFlags
+        let cli_runner = Runner::GrokCli {
+            bin: inspect.to_str().unwrap().into(),
+            workdir: work.to_str().unwrap().into(),
+            max_turns_approved: 10,
+            trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
+            exec: plain(),
+            profile: Some(ProfileConfig {
+                name: "base".into(),
+                profiles_dir: profiles.clone(),
+                delivery: ProfileDelivery::CliFlags,
+            }),
+        };
+        let ended = cli_runner
+            .run_job(
+                "check",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        let out = ended.result.unwrap();
+        assert_eq!(ended.permission_profile.as_deref(), Some("base"));
+        assert!(out.contains("--permission-mode dontAsk"));
+        assert!(out.contains("--session-id"));
+        assert!(out.contains("--allow Bash(timedatectl*)"));
+        assert!(out.contains("--deny Bash(sudo*)"));
+        assert!(
+            !out.contains("--allow Bash(cargo*)"),
+            "hard-coded list replaced by profile"
+        );
+        assert!(!out.contains("--trust"));
+        assert!(out.contains("GROK_CONFIG_PATH=\n"));
+
+        // 2. ConfigPath
+        let cfg_runner = Runner::GrokCli {
+            bin: inspect.to_str().unwrap().into(),
+            workdir: work.to_str().unwrap().into(),
+            max_turns_approved: 10,
+            trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
+            exec: plain(),
+            profile: Some(ProfileConfig {
+                name: "base".into(),
+                profiles_dir: profiles.clone(),
+                delivery: ProfileDelivery::ConfigPath,
+            }),
+        };
+        let ended = cfg_runner
+            .run_job(
+                "check",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        let out = ended.result.unwrap();
+        assert_eq!(ended.permission_profile.as_deref(), Some("base"));
+        assert!(out.contains("HAS_CONFIG_FILE=1"));
+        assert!(out.contains("CONFIG_HAS_ALLOW=1"));
+        assert!(out.contains("CONFIG_HAS_DENY=1"));
+        assert!(!out.contains("--allow "));
+        assert!(!out.contains("--deny "));
+        assert!(!out.contains("--trust"));
+
+        // 3. WorkdirTrust
+        let wt_runner = Runner::GrokCli {
+            bin: inspect.to_str().unwrap().into(),
+            workdir: work.to_str().unwrap().into(),
+            max_turns_approved: 10,
+            trusted_senders: trusted(),
+            allow_dirs: Vec::new(),
+            allow_rules: Vec::new(),
+            permission: GrokPermission::Restricted,
+            exec: plain(),
+            profile: Some(ProfileConfig {
+                name: "base".into(),
+                profiles_dir: profiles.clone(),
+                delivery: ProfileDelivery::WorkdirTrust,
+            }),
+        };
+        let ended = wt_runner
+            .run_job(
+                "check",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        let out = ended.result.unwrap();
+        assert_eq!(ended.permission_profile.as_deref(), Some("base"));
+        assert!(out.contains("--trust"));
+        assert!(!out.contains("--allow "));
+        assert!(!out.contains("--deny "));
+        assert!(out.contains("GROK_CONFIG_PATH=\n"));
+        let materialized = std::fs::read_to_string(work.join(".grok/config.toml")).unwrap();
+        assert!(materialized.contains("Bash(timedatectl*)"));
+        assert!(materialized.contains("Bash(sudo*)"));
+
+        // 4. Unapproved run never loads profile, --trust, or GROK_CONFIG_PATH
+        let ended_unapproved = wt_runner
+            .run_job(
+                "check",
+                Duration::from_secs(10),
+                TurnContext {
+                    approved: Some(false),
+                    from: "koder",
+                    max_turns: None,
+                },
+            )
+            .await;
+        let out_unapproved = ended_unapproved.result.unwrap();
+        assert!(ended_unapproved.permission_profile.is_none());
+        assert!(!out_unapproved.contains("--trust"));
+        assert!(!out_unapproved.contains("--allow "));
+        assert!(out_unapproved.contains("GROK_CONFIG_PATH=\n"));
+    }
+
+    #[test]
+    fn finish_grok_explicit_completion_and_blocked_status() {
+        // Bare ack without marker or done note -> Error("no completion status")
+        let bare = finish_grok(
+            true,
+            "Sure, I will get started.".into(),
+            "",
+            "sess-1",
+            CompletionStatus::Missing,
+            true,
+            Some("base".into()),
+        );
+        assert_eq!(
+            bare.result.unwrap_err(),
+            RunError::Partial {
+                reason: "no completion status",
+                text: "Sure, I will get started.".into(),
+            }
+        );
+        assert_eq!(bare.permission_profile.as_deref(), Some("base"));
+
+        // Explicit DOORBELL_STATUS: done -> Ok
+        let done_text = "All checks passed.\nDOORBELL_STATUS: done";
+        let status = detect_completion_status(done_text, "run checks", &[]);
+        assert_eq!(status, CompletionStatus::Done);
+        let done = finish_grok(
+            true,
+            done_text.into(),
+            "",
+            "sess-2",
+            status,
+            true,
+            Some("base".into()),
+        );
+        assert_eq!(done.result.unwrap(), done_text);
+
+        // Explicit DOORBELL_STATUS: blocked -> Partial("blocked")
+        let blocked_text = "Cannot run curl to external host.\nDOORBELL_STATUS: blocked";
+        let status = detect_completion_status(blocked_text, "fetch url", &[]);
+        assert_eq!(status, CompletionStatus::Blocked);
+        let blocked = finish_grok(
+            true,
+            blocked_text.into(),
+            "",
+            "sess-3",
+            status,
+            true,
+            Some("base".into()),
+        );
+        assert_eq!(
+            blocked.result.unwrap_err(),
+            RunError::Partial {
+                reason: "blocked",
+                text: blocked_text.into(),
+            }
+        );
+
+        // Task note with status: done or status: blocked referenced in prompt
+        let dir = tempfile::tempdir().unwrap();
+        let note_done = dir.path().join("task-done.md");
+        std::fs::write(&note_done, "---\ntitle: T\nstatus: done\n---\n\nDone.\n").unwrap();
+        let prompt = format!("Execute task note `{}` and update it.", note_done.display());
+        assert_eq!(
+            detect_completion_status("Updated the note.", &prompt, &[dir.path()]),
+            CompletionStatus::Done
+        );
+
+        let note_blocked = dir.path().join("task-blocked.md");
+        std::fs::write(
+            &note_blocked,
+            "---\ntitle: T\nstatus: blocked\n---\n\nBlocked.\n",
+        )
+        .unwrap();
+        let prompt_b = format!("Execute task note {} now.", note_blocked.display());
+        assert_eq!(
+            detect_completion_status("Updated the note.", &prompt_b, &[dir.path()]),
+            CompletionStatus::Blocked
+        );
     }
 }

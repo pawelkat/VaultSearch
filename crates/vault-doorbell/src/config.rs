@@ -14,6 +14,7 @@ use vault_common::session::BoxError;
 
 use crate::keys::is_slug;
 use crate::plan::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
+use crate::profile::{is_profile_slug, ProfileConfig, ProfileDelivery};
 use crate::runner::{GrokExec, GrokPermission};
 
 /// One worker. `proxy_url` is the Qwen chat proxy. It is empty for Grok.
@@ -134,6 +135,8 @@ pub struct GrokWorker {
     /// `VAULT_DOORBELL_GROK_DIAG` as the process reads it: `off` (unset or
     /// anything but the two values below), `1` or `pong`.
     pub diag_mode: &'static str,
+    /// Optional named TOML permission profile (`VAULT_DOORBELL_GROK_PERMISSION_PROFILE`).
+    pub profile: Option<ProfileConfig>,
 }
 
 const KEYS: &[&str] = &[
@@ -155,6 +158,9 @@ const KEYS: &[&str] = &[
     "VAULT_DOORBELL_GROK_ALLOW_DIRS",
     "VAULT_DOORBELL_GROK_ALLOW_RULES",
     "VAULT_DOORBELL_GROK_PERMISSION_MODE",
+    "VAULT_DOORBELL_GROK_PERMISSION_PROFILE",
+    "VAULT_DOORBELL_GROK_PROFILES_DIR",
+    "VAULT_DOORBELL_GROK_PROFILE_DELIVERY",
     "VAULT_DOORBELL_GROK_DIAG",
     "VAULT_DOORBELL_GROK_OUTPUT",
     "VAULT_DOORBELL_GROK_FINISH_GRACE_SECS",
@@ -547,6 +553,10 @@ fn grok_worker(
         Ok(exec) => exec,
         Err(err) => return (None, Some(err)),
     };
+    let profile = match parse_profile(file) {
+        Ok(profile) => profile,
+        Err(err) => return (None, Some(err)),
+    };
     (
         Some(GrokWorker {
             settings: Settings {
@@ -567,9 +577,54 @@ fn grok_worker(
             permission,
             exec,
             diag_mode: diag_mode_from(file),
+            profile,
         }),
         None,
     )
+}
+
+fn parse_profile(file: &BTreeMap<String, String>) -> Result<Option<ProfileConfig>, String> {
+    let name = match file
+        .get("VAULT_DOORBELL_GROK_PERMISSION_PROFILE")
+        .map(|v| v.trim())
+    {
+        None | Some("") => return Ok(None),
+        Some(name) => name,
+    };
+    if !is_profile_slug(name) {
+        return Err(format!(
+            "VAULT_DOORBELL_GROK_PERMISSION_PROFILE {name:?} is not a slug"
+        ));
+    }
+    let profiles_dir = match file
+        .get("VAULT_DOORBELL_GROK_PROFILES_DIR")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(dir) => {
+            if dir.contains(['\0', '\n', '\r'])
+                || std::path::Path::new(dir)
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err("VAULT_DOORBELL_GROK_PROFILES_DIR has an unsafe path".into());
+            }
+            PathBuf::from(dir)
+        }
+        None => home().join(".config/vault-doorbell/grok-profiles"),
+    };
+    let delivery = match file.get("VAULT_DOORBELL_GROK_PROFILE_DELIVERY") {
+        None => ProfileDelivery::CliFlags,
+        Some(text) => ProfileDelivery::parse(text).ok_or_else(|| {
+            "VAULT_DOORBELL_GROK_PROFILE_DELIVERY must be cli-flags, config-path, or workdir-trust"
+                .to_string()
+        })?,
+    };
+    Ok(Some(ProfileConfig {
+        name: name.to_string(),
+        profiles_dir,
+        delivery,
+    }))
 }
 
 /// `VAULT_DOORBELL_GROK_OUTPUT` is `stream-json` (default) or `plain`.
@@ -1227,5 +1282,41 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_grok_permission_profile_settings() {
+        let mut map = BTreeMap::new();
+        map.insert("VAULT_DOORBELL_ENABLE".into(), "1".into());
+        map.insert("VAULT_DOORBELL_DEVICE".into(), "towerx".into());
+        map.insert("VAULT_DOORBELL_GROK_ENABLE".into(), "1".into());
+        map.insert("VAULT_DOORBELL_GROK_WORKDIR".into(), "/tmp".into());
+        map.insert(
+            "VAULT_DOORBELL_GROK_PERMISSION_PROFILE".into(),
+            "deploy-llama".into(),
+        );
+        map.insert(
+            "VAULT_DOORBELL_GROK_PROFILES_DIR".into(),
+            "/etc/grok-profiles".into(),
+        );
+        map.insert(
+            "VAULT_DOORBELL_GROK_PROFILE_DELIVERY".into(),
+            "config-path".into(),
+        );
+        let host = host_from(&map).unwrap().unwrap();
+        let grok = host.grok.unwrap();
+        let profile = grok.profile.unwrap();
+        assert_eq!(profile.name, "deploy-llama");
+        assert_eq!(profile.profiles_dir, PathBuf::from("/etc/grok-profiles"));
+        assert_eq!(profile.delivery, ProfileDelivery::ConfigPath);
+
+        // Invalid slug skips grok worker with reason
+        map.insert(
+            "VAULT_DOORBELL_GROK_PERMISSION_PROFILE".into(),
+            "../evil".into(),
+        );
+        let host = host_from(&map).unwrap().unwrap();
+        assert!(host.grok.is_none());
+        assert!(host.grok_skip.unwrap().contains("not a slug"));
     }
 }

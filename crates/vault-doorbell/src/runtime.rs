@@ -695,6 +695,7 @@ mod tests {
                     finish_grace: Duration::ZERO,
                 },
                 diag_mode: "1",
+                profile: None,
             }),
             grok_skip: None,
             llama: None,
