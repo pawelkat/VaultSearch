@@ -38,7 +38,7 @@ pub struct Request {
     /// Optional request cap. The runner clamps it to the worker budget.
     pub max_turns: Option<u32>,
     /// Optional agent session id to resume (ontology sessionRef, #21).
-    /// Carried through unchanged; this worker does not act on it.
+    /// GrokCli resumes this session via `--resume <id>`; callbacks and result notes echo it.
     pub session_ref: Option<String>,
     pub body: String,
 }
@@ -93,6 +93,23 @@ pub fn worker_snapshot(
     Value::Object(doc)
 }
 
+/// Strict validation for an agent `sessionRef` passed to CLI flags such as
+/// `grok --resume <id>`: 1..=128 ASCII chars, starting with an alphanumeric
+/// character (so it can never look like a CLI flag or dot-path), containing
+/// only `[A-Za-z0-9._-]`.
+pub fn is_valid_session_ref(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 pub fn callback_document(
     request_id: &str,
     worker_id: &str,
@@ -100,6 +117,18 @@ pub fn callback_document(
     reason: Option<&str>,
     ts: &str,
     result_ref: Option<&str>,
+) -> Value {
+    callback_document_with_session(request_id, worker_id, status, reason, ts, result_ref, None)
+}
+
+pub fn callback_document_with_session(
+    request_id: &str,
+    worker_id: &str,
+    status: &str,
+    reason: Option<&str>,
+    ts: &str,
+    result_ref: Option<&str>,
+    session_ref: Option<&str>,
 ) -> Value {
     let mut doc = Map::new();
     doc.insert("@context".into(), json!(CONTEXT_URL));
@@ -117,6 +146,9 @@ pub fn callback_document(
     }
     if let Some(result_ref) = result_ref.filter(|r| !r.is_empty()) {
         doc.insert("resultRef".into(), json!(result_ref));
+    }
+    if let Some(session_ref) = session_ref.filter(|s| !s.is_empty()) {
+        doc.insert("sessionRef".into(), json!(session_ref));
     }
     doc.insert("ts".into(), json!(ts));
     Value::Object(doc)

@@ -69,6 +69,11 @@
       "type": "string",
       "pattern": "^Agents/Results/[0-9]{4}-(0[1-9]|1[0-2])/[^/]+[.]md$",
       "description": "Optional vault-relative path of the result note (Agents/Results/YYYY-MM/<id>.md). Only for status Done, or Error when a partial answer was written. The callback itself still has no result body."
+    },
+    "sessionRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional agent session id that ran (started or resumed), so callers can continue the same session on follow-up requests. Omit when unknown or inapplicable."
     }
   },
   "allOf": [

@@ -233,6 +233,11 @@ pub fn render_note_with(
             push_plain(&mut out, "grok_session", id);
         }
     }
+    if let Some(id) = grok_session.or(req.session_ref.as_deref()) {
+        if !id.is_empty() && !id.contains(|c: char| c.is_whitespace()) {
+            push_plain(&mut out, "sessionRef", id);
+        }
+    }
     if let Some(path) = extra.request_ref.filter(|p| !p.is_empty()) {
         push_plain(&mut out, "requestRef", path);
     }
@@ -281,6 +286,12 @@ pub fn render_orphaned_note(
     push_plain(&mut out, "ts", ts);
     if let Some(id) = get("grok_session").filter(|id| !id.contains(char::is_whitespace)) {
         push_plain(&mut out, "grok_session", id);
+    }
+    if let Some(id) = get("sessionRef")
+        .or_else(|| get("grok_session"))
+        .filter(|id| !id.contains(char::is_whitespace))
+    {
+        push_plain(&mut out, "sessionRef", id);
     }
     if let Some(path) = get("requestRef") {
         push_plain(&mut out, "requestRef", path);
@@ -460,6 +471,7 @@ mod tests {
             Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881"),
         );
         assert!(with_session.contains("grok_session: 01a22ce4-f0ab-73a0-a495-c150dfc5e881\n"));
+        assert!(with_session.contains("sessionRef: 01a22ce4-f0ab-73a0-a495-c150dfc5e881\n"));
     }
 
     fn fm(text: &str) -> serde_json::Value {

@@ -48,6 +48,8 @@ pub struct TurnContext<'a> {
     pub from: &'a str,
     /// Optional request `maxTurns`. `None` means use the budget.
     pub max_turns: Option<u32>,
+    /// Optional agent `sessionRef` to resume via `--resume <id>`.
+    pub session_ref: Option<&'a str>,
 }
 
 /// How a grok child's output is read.
@@ -155,6 +157,7 @@ impl Runner {
                 approved: None,
                 from: "",
                 max_turns: None,
+                session_ref: None,
             },
         )
         .await
@@ -194,7 +197,7 @@ impl Runner {
                     *max_turns_approved,
                     trusted_senders,
                 );
-                grok_cli(
+                grok_cli_with_session(
                     bin,
                     workdir,
                     body,
@@ -207,6 +210,7 @@ impl Runner {
                         permission: *permission,
                     },
                     *exec,
+                    turns.session_ref,
                 )
                 .await
             }
@@ -322,6 +326,7 @@ async fn qwen_proxy(base_url: &str, body: &str) -> Result<String, RunError> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn grok_cli(
     bin: &str,
     workdir: &str,
@@ -332,6 +337,44 @@ async fn grok_cli(
     allow: GrokAllow<'_>,
     exec: GrokExec,
 ) -> Ended {
+    grok_cli_with_session(
+        bin, workdir, body, max_turns, timeout, scoped, allow, exec, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grok_cli_with_session(
+    bin: &str,
+    workdir: &str,
+    body: &str,
+    max_turns: u32,
+    timeout: Duration,
+    scoped: bool,
+    allow: GrokAllow<'_>,
+    exec: GrokExec,
+    resume_session: Option<&str>,
+) -> Ended {
+    let (session_id, initial_resume) = match resume_session {
+        Some(raw) => {
+            if !crate::model::is_valid_session_ref(raw) {
+                return Ended {
+                    result: Err(RunError::Rejected("invalid sessionRef")),
+                    grok_session: None,
+                };
+            }
+            (raw.to_string(), true)
+        }
+        None => match new_session_id() {
+            Ok(id) => (id, false),
+            Err(err) => {
+                return Ended {
+                    result: Err(err),
+                    grok_session: None,
+                };
+            }
+        },
+    };
     let dir = Path::new(workdir);
     if !dir.is_dir() {
         return Ended {
@@ -343,15 +386,6 @@ async fn grok_cli(
     // startup diagnostics never overlap, so they cannot contend on ~/.grok.
     // The deadline starts after the lock is held.
     let _one_at_a_time = lock_grok().await;
-    let session_id = match new_session_id() {
-        Ok(id) => id,
-        Err(err) => {
-            return Ended {
-                result: Err(err),
-                grok_session: None,
-            };
-        }
-    };
     let path = std::env::temp_dir().join(format!(
         "vault-doorbell-{}-{}.txt",
         std::process::id(),
@@ -373,7 +407,7 @@ async fn grok_cli(
         scoped,
         allow,
         session_id: &session_id,
-        resume: false,
+        resume: initial_resume,
         exec,
     })
     .await;
@@ -993,6 +1027,7 @@ mod tests {
                     approved: None,
                     from: "koder",
                     max_turns: Some(12),
+                    session_ref: None,
                 },
             )
             .await;
@@ -1065,6 +1100,7 @@ mod tests {
                     approved: Some(true),
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1354,6 +1390,7 @@ mod tests {
                     approved: Some(false),
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1395,6 +1432,7 @@ mod tests {
                     approved: None,
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1436,6 +1474,7 @@ mod tests {
                     approved: None,
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1471,6 +1510,7 @@ mod tests {
                         approved,
                         from,
                         max_turns: None,
+                        session_ref: None,
                     },
                 )
                 .await;
@@ -1510,6 +1550,7 @@ mod tests {
                     approved: Some(true),
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1574,6 +1615,7 @@ mod tests {
                     approved: None,
                     from: "koder",
                     max_turns: None,
+                    session_ref: None,
                 },
             )
             .await;
@@ -1605,6 +1647,7 @@ mod tests {
             approved: None,
             from: "koder",
             max_turns: None,
+            session_ref: None,
         }
     }
 
@@ -1869,5 +1912,92 @@ mod tests {
             .run_job("ping", Duration::from_secs(10), run_ctx())
             .await;
         assert_eq!(ended.result.unwrap(), "RUST_LOG=unset");
+    }
+
+    #[tokio::test]
+    async fn grok_cli_resumes_existing_session_when_session_ref_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let args_log = dir.path().join("args.txt");
+        let bin = script(
+            dir.path(),
+            "fake-grok-resume",
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\nprintf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"resumed ok\"}}]}}}}' '{{\"type\":\"result\",\"subtype\":\"success\"}}'\n",
+                args_log.display()
+            ),
+        );
+        let runner = Runner::GrokCli {
+            bin: bin.to_string_lossy().into_owned(),
+            workdir: work.to_string_lossy().into_owned(),
+            max_turns_approved: 10,
+            trusted_senders: vec!["koder".into()],
+            allow_dirs: vec![],
+            allow_rules: vec![],
+            permission: GrokPermission::Full,
+            exec: GrokExec::default(),
+        };
+        let ended = runner
+            .run_job(
+                "continue our work",
+                Duration::from_secs(5),
+                TurnContext {
+                    approved: Some(true),
+                    from: "koder",
+                    max_turns: None,
+                    session_ref: Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881"),
+                },
+            )
+            .await;
+        assert_eq!(ended.result.unwrap(), "resumed ok");
+        assert_eq!(
+            ended.grok_session.as_deref(),
+            Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881")
+        );
+        let args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            args.contains("--resume\n01a22ce4-f0ab-73a0-a495-c150dfc5e881\n"),
+            "expected --resume with session_ref, got:\n{args}"
+        );
+        assert!(
+            !args.contains("--session-id\n"),
+            "must not pass --session-id when resuming:\n{args}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_cli_rejects_unsafe_session_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::GrokCli {
+            bin: "/bin/false".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            max_turns_approved: 10,
+            trusted_senders: vec!["koder".into()],
+            allow_dirs: vec![],
+            allow_rules: vec![],
+            permission: GrokPermission::Full,
+            exec: GrokExec::default(),
+        };
+        for bad in ["", "--evil", "../escape", "has space", "a/b", ".hidden"] {
+            let ended = runner
+                .run_job(
+                    "hi",
+                    Duration::from_secs(5),
+                    TurnContext {
+                        approved: Some(true),
+                        from: "koder",
+                        max_turns: None,
+                        session_ref: Some(bad),
+                    },
+                )
+                .await;
+            assert_eq!(
+                ended.result,
+                Err(RunError::Rejected("invalid sessionRef")),
+                "expected rejection for {bad:?}"
+            );
+            assert!(ended.grok_session.is_none());
+        }
     }
 }

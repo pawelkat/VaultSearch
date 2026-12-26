@@ -281,4 +281,32 @@ mod tests {
             assert!(validate_request_note(&doc).is_err(), "sessionRef {bad}");
         }
     }
+
+    #[test]
+    fn callback_session_ref_is_optional_and_must_be_non_empty_string() {
+        let ts = "2026-12-26T14:20:00+01:00";
+        let with_sess = crate::model::callback_document_with_session(
+            "req-sess",
+            "latitude-grok",
+            "Done",
+            None,
+            ts,
+            Some("Agents/Results/2026-12/req-sess.md"),
+            Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881"),
+        );
+        validate_callback(&with_sess).expect("callback with sessionRef");
+        assert_eq!(
+            with_sess["sessionRef"],
+            "01a22ce4-f0ab-73a0-a495-c150dfc5e881"
+        );
+
+        for bad in [json!(""), json!(null), json!(42)] {
+            let mut doc = with_sess.clone();
+            doc["sessionRef"] = bad.clone();
+            assert!(
+                validate_callback(&doc).is_err(),
+                "callback sessionRef {bad} must be rejected"
+            );
+        }
+    }
 }
