@@ -1,0 +1,26 @@
+# Base permission profile for approved doorbell GrokCli runs.
+# Intended for everyday repo and vault work (git, cargo, vault-events-agent
+# status/restart). Does not include deploys, installs, or llama-server.
+# Host-specific Edit/Write roots belong in <profiles-dir>/base.local.toml
+# or VAULT_DOORBELL_GROK_ALLOW_DIRS.
+
+[permission]
+allow = [
+  "Read",
+  "Grep",
+  "Bash(git*)",
+  "Bash(cargo*)",
+  "Bash(systemctl --user status vault-events-agent)",
+  "Bash(systemctl --user restart vault-events-agent)",
+]
+deny = [
+  "Bash(sudo*)",
+  "Bash(rm -rf *)",
+  "Bash(rm *)",
+  "Read(**/.config/vault-doorbell/webhooks.env)",
+  "Edit(**/.config/vault-doorbell/webhooks.env)",
+  "Write(**/.config/vault-doorbell/webhooks.env)",
+  "Read(**/.ssh/**)",
+  "Edit(**/.ssh/**)",
+  "Write(**/.ssh/**)",
+]

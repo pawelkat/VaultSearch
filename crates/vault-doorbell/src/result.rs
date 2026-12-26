@@ -184,6 +184,7 @@ pub fn result_rel(id: &str, now_utc: OffsetDateTime) -> Result<String, String> {
     Ok(format!("Agents/Results/{year:04}-{month:02}/{id}.md"))
 }
 
+#[cfg(test)]
 pub fn render_note(
     req: &Request,
     worker: &str,
@@ -209,6 +210,7 @@ pub fn render_note(
 pub struct NoteExtra<'a> {
     pub request_ref: Option<&'a str>,
     pub reason: Option<&'a str>,
+    pub permission_profile: Option<&'a str>,
 }
 
 pub fn render_note_with(
@@ -253,6 +255,11 @@ pub fn render_note_with(
     out.push_str(answer);
     if !answer.ends_with('\n') {
         out.push('\n');
+    }
+    if let Some(profile) = extra.permission_profile.filter(|p| !p.is_empty()) {
+        out.push_str("\nPermission profile: `");
+        out.push_str(profile);
+        out.push_str("`\n");
     }
     out
 }
@@ -489,6 +496,7 @@ mod tests {
                 &NoteExtra {
                     request_ref: Some(rr),
                     reason,
+                    permission_profile: None,
                 },
             );
             let doc = fm(&text);
@@ -605,5 +613,27 @@ mod tests {
                 .unwrap(),
             b"one"
         );
+    }
+
+    #[test]
+    fn render_note_with_records_permission_profile_in_markdown() {
+        let r = req("2026-12-26T14-00-00Z-prof1", "run deploy");
+        let text = render_note_with(
+            &r,
+            "towerx-grok",
+            "Done",
+            "2026-12-26T14:00:00Z",
+            "All checks passed.\nDOORBELL_STATUS: done",
+            Some("01a22ce4-f0ab-73a0-a495-c150dfc5e881"),
+            &NoteExtra {
+                request_ref: None,
+                reason: None,
+                permission_profile: Some("deploy-llama"),
+            },
+        );
+        let doc = fm(&text);
+        crate::validate::validate_result_note(&doc).unwrap();
+        assert!(text.contains("Permission profile: `deploy-llama`\n"));
+        assert!(!text.contains("permission_profile:"));
     }
 }

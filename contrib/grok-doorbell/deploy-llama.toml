@@ -1,0 +1,55 @@
+# Scoped deploy profile for vault-events + llama-server model switch runs.
+# Extends the base everyday rules with binary backup/install, llama-server
+# unit management, loopback-only health checks, and chmod 600 on models.toml.
+# Host-specific absolute paths can be added in deploy-llama.local.toml.
+
+[permission]
+allow = [
+  "Read",
+  "Grep",
+  "Bash(git*)",
+  "Bash(cargo*)",
+  "Bash(systemctl --user daemon-reload)",
+  "Bash(systemctl --user status vault-events-agent)",
+  "Bash(systemctl --user restart vault-events-agent)",
+  "Bash(systemctl --user status llama-server*)",
+  "Bash(systemctl --user restart llama-server*)",
+  "Bash(systemctl --user cat llama-server*)",
+  "Bash(systemctl --user show llama-server*)",
+  "Bash(journalctl --user -u vault-events-agent*)",
+  "Bash(journalctl --user -u llama-server*)",
+  "Bash(cp -p ~/.local/bin/vault-events*)",
+  "Bash(cp -p /home/*/.local/bin/vault-events*)",
+  "Bash(install -m 755 * ~/.local/bin/vault-events*)",
+  "Bash(install -m 755 * /home/*/.local/bin/vault-events*)",
+  "Bash(mkdir -p ~/.config/llama-server*)",
+  "Bash(mkdir -p /home/*/.config/llama-server*)",
+  "Bash(chmod 600 ~/.config/llama-server/models.toml)",
+  "Bash(chmod 600 /home/*/.config/llama-server/models.toml)",
+  "Bash(curl *http://127.0.0.1:8080*)",
+  "Bash(curl *http://127.0.0.1:8082*)",
+  "Bash(ps *)",
+  "Bash(sha256sum *llama-server*)",
+  "Bash(timedatectl*)",
+  "Bash(ls *models*)",
+  "Bash(vault-events llama*)",
+  "Bash(vault-events workers*)",
+  "Bash(vault-events peers*)",
+  "Edit(**/.config/llama-server/**)",
+  "Write(**/.config/llama-server/**)",
+  "Edit(**/.config/systemd/user/llama-server.service.d/**)",
+  "Write(**/.config/systemd/user/llama-server.service.d/**)",
+  "Edit(**/.config/vault-doorbell/config.env)",
+  "Write(**/.config/vault-doorbell/config.env)",
+]
+deny = [
+  "Bash(sudo*)",
+  "Bash(rm -rf *)",
+  "Bash(rm *)",
+  "Read(**/.config/vault-doorbell/webhooks.env)",
+  "Edit(**/.config/vault-doorbell/webhooks.env)",
+  "Write(**/.config/vault-doorbell/webhooks.env)",
+  "Read(**/.ssh/**)",
+  "Edit(**/.ssh/**)",
+  "Write(**/.ssh/**)",
+]

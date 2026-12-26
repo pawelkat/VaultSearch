@@ -25,7 +25,7 @@ use crate::model::{
 use crate::notes::{self, BadNote, Found, NoteJob};
 use crate::plan::{plan_for, Plan};
 use crate::policy::runner_allowed;
-use crate::result::{render_note, render_note_with, result_rel, NoteExtra, SharedWriter};
+use crate::result::{render_note_with, result_rel, NoteExtra, SharedWriter};
 use crate::runner::{Ended, RunError, Runner, TurnContext};
 use crate::validate::{validate_callback, validate_request, validate_worker};
 use vault_common::session::BoxError;
@@ -381,6 +381,7 @@ fn note_extra<'a>(job_rel: &'a str, reason: Option<&'a str>) -> NoteExtra<'a> {
     NoteExtra {
         request_ref: Some(job_rel),
         reason,
+        permission_profile: None,
     }
 }
 
@@ -429,6 +430,8 @@ async fn run_note(session: &Session, live: &Live, runner: &Runner, job: &NoteJob
             .reason
             .map(|r| format!("{status}: {r}\n"))
             .unwrap_or_else(|| format!("{status}\n"));
+        let mut extra = note_extra(&job.request_rel, outcome.reason.or(Some(outcome.status)));
+        extra.permission_profile = outcome.permission_profile.as_deref();
         let note = render_note_with(
             &job.req,
             worker,
@@ -436,7 +439,7 @@ async fn run_note(session: &Session, live: &Live, runner: &Runner, job: &NoteJob
             &now_rfc3339(),
             &text,
             outcome.grok_session.as_deref(),
-            &note_extra(&job.request_rel, outcome.reason.or(Some(outcome.status))),
+            &extra,
         );
         match live
             .writer
@@ -612,6 +615,7 @@ struct Outcome {
     proxy_note: Option<&'static str>,
     result_ref: Option<String>,
     grok_session: Option<String>,
+    permission_profile: Option<String>,
 }
 
 fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
@@ -621,6 +625,7 @@ fn bare(status: &'static str, reason: Option<&'static str>) -> Outcome {
         proxy_note: None,
         result_ref: None,
         grok_session: None,
+        permission_profile: None,
     }
 }
 
@@ -644,6 +649,7 @@ async fn execute(
             let Ended {
                 result,
                 grok_session,
+                permission_profile,
             } = runner
                 .run_job(
                     &req.body,
@@ -668,17 +674,18 @@ async fn execute(
                     &text,
                     Some("ok"),
                     grok_session,
+                    permission_profile,
                     None,
                 ),
-                Ok(_) => {
-                    bare("Error", Some("the runner returned no message")).session(grok_session)
-                }
-                Err(RunError::Timeout) => {
-                    bare("Timeout", Some("the job exceeded its timeout")).session(grok_session)
-                }
-                Err(RunError::Rejected(reason)) => {
-                    bare("Rejected", Some(reason)).session(grok_session)
-                }
+                Ok(_) => bare("Error", Some("the runner returned no message"))
+                    .session(grok_session)
+                    .profile(permission_profile),
+                Err(RunError::Timeout) => bare("Timeout", Some("the job exceeded its timeout"))
+                    .session(grok_session)
+                    .profile(permission_profile),
+                Err(RunError::Rejected(reason)) => bare("Rejected", Some(reason))
+                    .session(grok_session)
+                    .profile(permission_profile),
                 Err(RunError::Partial { reason, text }) if !text.is_empty() => {
                     let outcome = store(
                         live,
@@ -688,6 +695,7 @@ async fn execute(
                         &text,
                         None,
                         grok_session,
+                        permission_profile,
                         Some(reason),
                     );
                     if outcome.result_ref.is_some() {
@@ -697,7 +705,9 @@ async fn execute(
                     }
                 }
                 Err(RunError::Partial { reason, .. }) | Err(RunError::Failed(reason)) => {
-                    bare("Error", Some(reason)).session(grok_session)
+                    bare("Error", Some(reason))
+                        .session(grok_session)
+                        .profile(permission_profile)
                 }
             }
         }
@@ -717,10 +727,13 @@ fn store(
     answer: &str,
     proxy_note: Option<&'static str>,
     grok_session: Option<String>,
+    permission_profile: Option<String>,
     reason: Option<&str>,
 ) -> Outcome {
     if let Some(job) = note_job {
         // Vaultgram: rewrite our own InProgress claim.
+        let mut extra = note_extra(&job.request_rel, reason);
+        extra.permission_profile = permission_profile.as_deref();
         let note = render_note_with(
             req,
             &live.settings.worker_id,
@@ -728,7 +741,7 @@ fn store(
             &now_rfc3339(),
             answer,
             grok_session.as_deref(),
-            &note_extra(&job.request_rel, reason),
+            &extra,
         );
         return match live.writer.replace_own(
             &job.result_rel,
@@ -741,10 +754,13 @@ fn store(
                 proxy_note,
                 result_ref: Some(job.result_rel.clone()),
                 grok_session,
+                permission_profile,
             },
             Err(err) => {
                 tracing::warn!(id = %req.id, "vaultgram: result note not rewritten: {err}");
-                bare("Error", Some("could not write the result note")).session(grok_session)
+                bare("Error", Some("could not write the result note"))
+                    .session(grok_session)
+                    .profile(permission_profile)
             }
         };
     }
@@ -752,16 +768,24 @@ fn store(
     let rel = match result_rel(&req.id, now) {
         Ok(rel) => rel,
         Err(_) => {
-            return bare("Error", Some("request id is not a safe file name")).session(grok_session);
+            return bare("Error", Some("request id is not a safe file name"))
+                .session(grok_session)
+                .profile(permission_profile);
         }
     };
-    let note = render_note(
+    let extra = NoteExtra {
+        request_ref: None,
+        reason: None,
+        permission_profile: permission_profile.as_deref(),
+    };
+    let note = render_note_with(
         req,
         &live.settings.worker_id,
         status,
         &now_rfc3339(),
         answer,
         grok_session.as_deref(),
+        &extra,
     );
     match live
         .writer
@@ -773,11 +797,16 @@ fn store(
             proxy_note,
             result_ref: Some(rel),
             grok_session,
+            permission_profile,
         },
         Err(err) if err == "result note already exists" => {
-            bare("Error", Some("result note already exists")).session(grok_session)
+            bare("Error", Some("result note already exists"))
+                .session(grok_session)
+                .profile(permission_profile)
         }
-        Err(_) => bare("Error", Some("could not write the result note")).session(grok_session),
+        Err(_) => bare("Error", Some("could not write the result note"))
+            .session(grok_session)
+            .profile(permission_profile),
     }
 }
 
@@ -789,6 +818,11 @@ impl Outcome {
 
     fn session(mut self, grok_session: Option<String>) -> Self {
         self.grok_session = grok_session;
+        self
+    }
+
+    fn profile(mut self, permission_profile: Option<String>) -> Self {
+        self.permission_profile = permission_profile;
         self
     }
 }

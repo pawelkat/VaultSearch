@@ -24,6 +24,7 @@ mod model;
 mod notes;
 mod plan;
 mod policy;
+pub mod profile;
 mod result;
 mod runner;
 mod runtime;
@@ -143,6 +144,7 @@ pub async fn start(
             allow_rules: grok.allow_rules,
             permission: grok.permission,
             exec: grok.exec,
+            profile: grok.profile,
         };
         let id = grok.settings.worker_id.clone();
         match spawn(session.clone(), grok.settings, runner, writer).await {
