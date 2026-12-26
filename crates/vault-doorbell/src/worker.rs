@@ -20,7 +20,8 @@ use zenoh::Session;
 use crate::config::Settings;
 use crate::keys::{callback_key, is_slug, request_key, safe_file_stem, worker_key};
 use crate::model::{
-    callback_document, now_rfc3339, parse_request, worker_snapshot, LooseRequest, Mode, Request,
+    callback_document_with_session, now_rfc3339, parse_request, worker_snapshot, LooseRequest,
+    Mode, Request,
 };
 use crate::notes::{self, BadNote, Found, NoteJob};
 use crate::plan::{plan_for, Plan};
@@ -542,6 +543,7 @@ async fn bad_note(session: &Session, live: &Live, bad: &BadNote) {
         "Error",
         Some("request note is invalid"),
         Some(&bad.result_rel),
+        None,
     )
     .await;
 }
@@ -652,6 +654,7 @@ async fn execute(
                         approved: req.approved,
                         from: &req.from,
                         max_turns: req.max_turns,
+                        session_ref: req.session_ref.as_deref(),
                     },
                 )
                 .await;
@@ -810,6 +813,10 @@ async fn finish(session: &Session, live: &Live, req: &Request, outcome: &Outcome
         outcome.status,
         outcome.reason,
         outcome.result_ref.as_deref(),
+        outcome
+            .grok_session
+            .as_deref()
+            .or(req.session_ref.as_deref()),
     )
     .await;
 }
@@ -841,10 +848,12 @@ async fn reject_loose(session: &Session, live: &Live, doc: &Value, reason: &str)
         "Rejected",
         Some(reason),
         None,
+        None,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_callback(
     session: &Session,
     worker_id: &str,
@@ -853,18 +862,20 @@ async fn publish_callback(
     status: &str,
     reason: Option<&str>,
     result_ref: Option<&str>,
+    session_ref: Option<&str>,
 ) {
     if !is_slug(bot) {
         tracing::warn!(id = %request_id, "doorbell callback bot is not a slug");
         return;
     }
-    let doc = callback_document(
+    let doc = callback_document_with_session(
         request_id,
         worker_id,
         status,
         reason,
         &now_rfc3339(),
         result_ref,
+        session_ref,
     );
     if let Err(err) = validate_callback(&doc) {
         tracing::error!(id = %request_id, "refusing an invalid callback: {err}");

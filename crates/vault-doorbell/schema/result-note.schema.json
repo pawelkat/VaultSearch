@@ -33,6 +33,11 @@
       "type": "string",
       "format": "date-time"
     },
+    "sessionRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional agent session id to resume (a session an earlier request started on the same worker). Omit to start a new session."
+    },
     "to": {
       "type": "string",
       "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",

@@ -412,6 +412,7 @@ pub async fn report(opts: DiagOptions) -> Vec<String> {
                             approved: None,
                             from: "doorbell-diag",
                             max_turns: Some(1),
+                            session_ref: None,
                         },
                     )
                     .await;
