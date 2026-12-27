@@ -17,7 +17,12 @@
 //! - A file must parse, have `schemaVersion` 3 and a non-empty `@graph`, and
 //!   pass `vault_doorbell::validate_caps` (the bundled caps v3 schema).
 //! - Every node must have an allowed `@type` ([`ALLOWED_TYPES`]) and belong to
-//!   this device: `hostedOn` is this device, or `publishedOn` is.
+//!   this device. `ChatProvider`, `SearchIndex`, `CodingAgent`, `ChatModel`,
+//!   `WorkerRuntime` and `WorkerSnapshot` belong here when `hostedOn` is this
+//!   device, or `publishedOn` is. Camera fragments (`Place`, `Camera`,
+//!   `CameraStream`, plain `Device`, `Software`, `SoftwareRelease`, and a
+//!   standalone camera whose `@type` is `["Device", "Camera"]`) belong here
+//!   by reference inside the same fragment; see [`check_graph`].
 //! - One bad node rejects the whole file. A rejected file is skipped, and
 //!   logged once per (file, mtime); the reply is still served.
 //! - Stale: a file not rewritten for `live_secs` loses its live values
@@ -42,8 +47,24 @@ pub const MAX_FILES: usize = 32;
 /// Default for `--caps-fragment-live-secs`.
 pub const DEFAULT_LIVE_SECS: u64 = 180;
 /// Node types a fragment may contribute. Not `ZenohSession` (vault-events'
-/// own) and not `Device`.
+/// own). `Device` is the plain device node of a camera fragment, not a Zorg
+/// member (`@type` array of `Device` plus a nature and a role class).
 pub const ALLOWED_TYPES: &[&str] = &[
+    "ChatProvider",
+    "SearchIndex",
+    "CodingAgent",
+    "ChatModel",
+    "WorkerRuntime",
+    "WorkerSnapshot",
+    "Place",
+    "Camera",
+    "CameraStream",
+    "Device",
+    "Software",
+    "SoftwareRelease",
+];
+/// Types that still use the `hostedOn` / `publishedOn` ownership rule.
+const HOSTED_TYPES: &[&str] = &[
     "ChatProvider",
     "SearchIndex",
     "CodingAgent",
@@ -205,9 +226,8 @@ fn read_fragment(
     }
     vault_doorbell::validate_caps(&doc).map_err(|e| format!("not caps v3: {e}"))?;
     let device_iri = format!("{ID_BASE}{device}");
-    for node in doc["@graph"].as_array().into_iter().flatten() {
-        check_node(node, device, &device_iri)?;
-    }
+    let graph = doc["@graph"].as_array().cloned().unwrap_or_default();
+    check_graph(&graph, device, &device_iri)?;
     let age = meta
         .modified()
         .ok()
@@ -231,17 +251,74 @@ fn read_fragment(
     Ok((nodes, stale))
 }
 
-fn check_node(node: &Value, device: &str, device_iri: &str) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Hosted,
+    Place,
+    Device,
+    BuiltInCamera,
+    StandaloneCamera,
+    CameraStream,
+    Software,
+    SoftwareRelease,
+}
+
+/// `@type` as a string, or as the standalone-camera array `["Device", "Camera"]`
+/// (either order). Any other array is rejected, including a Zorg member node
+/// and an array that mixes an allowed type with a forbidden one.
+fn node_kind(node: &Value) -> Result<NodeKind, String> {
     let id = node_id(node).unwrap_or("?");
-    let ty = node.get("@type").and_then(Value::as_str).unwrap_or("");
-    if !ALLOWED_TYPES.contains(&ty) {
-        return Err(format!(
-            "node {id}: @type {ty:?} is not accepted from a fragment"
-        ));
+    match node.get("@type") {
+        Some(Value::String(ty)) => {
+            if !ALLOWED_TYPES.contains(&ty.as_str()) {
+                return Err(format!(
+                    "node {id}: @type {ty:?} is not accepted from a fragment"
+                ));
+            }
+            Ok(match ty.as_str() {
+                "Place" => NodeKind::Place,
+                "Device" => NodeKind::Device,
+                "Camera" => NodeKind::BuiltInCamera,
+                "CameraStream" => NodeKind::CameraStream,
+                "Software" => NodeKind::Software,
+                "SoftwareRelease" => NodeKind::SoftwareRelease,
+                other if HOSTED_TYPES.contains(&other) => NodeKind::Hosted,
+                _ => {
+                    return Err(format!(
+                        "node {id}: @type {ty:?} is not accepted from a fragment"
+                    ));
+                }
+            })
+        }
+        Some(Value::Array(items)) => {
+            let types: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+            let Some(types) = types else {
+                return Err(format!(
+                    "node {id}: @type {items:?} is not accepted from a fragment"
+                ));
+            };
+            let standalone = types.len() == 2
+                && types.contains(&"Device")
+                && types.contains(&"Camera")
+                && types[0] != types[1];
+            if standalone {
+                Ok(NodeKind::StandaloneCamera)
+            } else {
+                Err(format!(
+                    "node {id}: @type {types:?} is not accepted from a fragment"
+                ))
+            }
+        }
+        other => Err(format!(
+            "node {id}: @type {other:?} is not accepted from a fragment"
+        )),
     }
+}
+
+fn hosted_owned(node: &Value, device: &str, device_iri: &str) -> bool {
     let hosted = node.get("hostedOn");
     let published = node.get("publishedOn").and_then(Value::as_str);
-    let ours = match (hosted, published) {
+    match (hosted, published) {
         (Some(h), _) => {
             h.get("deviceId").and_then(Value::as_str) == Some(device)
                 && h.get("@id").and_then(Value::as_str) == Some(device_iri)
@@ -249,11 +326,141 @@ fn check_node(node: &Value, device: &str, device_iri: &str) -> Result<(), String
         }
         (None, Some(p)) => p == device_iri,
         (None, None) => false,
-    };
-    if !ours {
-        return Err(format!(
-            "node {id}: not hostedOn or publishedOn this device ({device})"
-        ));
+    }
+}
+
+/// One IRI or an array of IRIs.
+fn iri_values(node: &Value, key: &str) -> Vec<String> {
+    match node.get(key) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn mentions(node: &Value, key: &str, device_iri: &str) -> bool {
+    iri_values(node, key).iter().any(|v| v == device_iri)
+}
+
+/// Every node must be an allowed type and belong to this device.
+///
+/// Hosted types keep `hostedOn` / `publishedOn`. Camera-fragment types are
+/// owned by reference, computed as a fixed point over the fragment so a
+/// chain does not depend on `@graph` order:
+///
+/// - `CameraStream`: `servedBy` is this device, or `proxiedBy` contains it.
+/// - built-in `Camera`: `builtInto` is this device, or an owned stream's `streamOf`.
+/// - standalone `["Device", "Camera"]`: `@id` is this device, or an owned stream's `streamOf`.
+/// - plain `Device`: `@id` is this device, or an owned stream or camera names it
+///   (`servedBy`, `proxiedBy`, `builtInto`).
+/// - `Place`: an owned node names it (`locatedIn`, `plannedSubnetRouterFor`),
+///   or an owned place names it with `withinPlace` (transitive).
+/// - `Software` / `SoftwareRelease`: an owned stream names it (`streamSoftware`,
+///   `streamRelease`), or an owned release names the software with `releaseOf`.
+///
+/// One unowned or disallowed node rejects the whole file.
+fn check_graph(graph: &[Value], device: &str, device_iri: &str) -> Result<(), String> {
+    let mut kinds = Vec::with_capacity(graph.len());
+    for node in graph {
+        kinds.push(node_kind(node)?);
+    }
+    let mut owned = vec![false; graph.len()];
+    for (i, node) in graph.iter().enumerate() {
+        owned[i] = match kinds[i] {
+            NodeKind::Hosted => {
+                if !hosted_owned(node, device, device_iri) {
+                    let id = node_id(node).unwrap_or("?");
+                    return Err(format!(
+                        "node {id}: not hostedOn or publishedOn this device ({device})"
+                    ));
+                }
+                true
+            }
+            NodeKind::CameraStream => {
+                node.get("servedBy").and_then(Value::as_str) == Some(device_iri)
+                    || mentions(node, "proxiedBy", device_iri)
+            }
+            NodeKind::BuiltInCamera => {
+                node.get("builtInto").and_then(Value::as_str) == Some(device_iri)
+            }
+            NodeKind::StandaloneCamera | NodeKind::Device => node_id(node) == Some(device_iri),
+            NodeKind::Place | NodeKind::Software | NodeKind::SoftwareRelease => false,
+        };
+    }
+
+    loop {
+        let mut stream_of = HashSet::new();
+        let mut device_refs = HashSet::new();
+        let mut place_refs = HashSet::new();
+        let mut software_refs = HashSet::new();
+        let mut release_refs = HashSet::new();
+        for (i, node) in graph.iter().enumerate() {
+            if !owned[i] {
+                continue;
+            }
+            match kinds[i] {
+                NodeKind::CameraStream => {
+                    stream_of.extend(iri_values(node, "streamOf"));
+                    device_refs.extend(iri_values(node, "servedBy"));
+                    device_refs.extend(iri_values(node, "proxiedBy"));
+                    software_refs.extend(iri_values(node, "streamSoftware"));
+                    release_refs.extend(iri_values(node, "streamRelease"));
+                }
+                NodeKind::BuiltInCamera | NodeKind::StandaloneCamera => {
+                    device_refs.extend(iri_values(node, "builtInto"));
+                }
+                NodeKind::SoftwareRelease => {
+                    software_refs.extend(iri_values(node, "releaseOf"));
+                }
+                _ => {}
+            }
+            place_refs.extend(iri_values(node, "locatedIn"));
+            place_refs.extend(iri_values(node, "plannedSubnetRouterFor"));
+            if kinds[i] == NodeKind::Place {
+                place_refs.extend(iri_values(node, "withinPlace"));
+            }
+        }
+        let mut changed = false;
+        for (i, node) in graph.iter().enumerate() {
+            if owned[i] {
+                continue;
+            }
+            let Some(id) = node_id(node) else {
+                continue;
+            };
+            let now = match kinds[i] {
+                NodeKind::BuiltInCamera | NodeKind::StandaloneCamera => stream_of.contains(id),
+                NodeKind::Device => device_refs.contains(id),
+                NodeKind::Place => place_refs.contains(id),
+                NodeKind::Software => software_refs.contains(id),
+                NodeKind::SoftwareRelease => release_refs.contains(id),
+                NodeKind::Hosted | NodeKind::CameraStream => false,
+            };
+            if now {
+                owned[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (i, node) in graph.iter().enumerate() {
+        if owned[i] {
+            continue;
+        }
+        let id = node_id(node).unwrap_or("?");
+        if kinds[i] == NodeKind::Hosted {
+            return Err(format!(
+                "node {id}: not hostedOn or publishedOn this device ({device})"
+            ));
+        }
+        return Err(format!("node {id}: not owned by this device ({device})"));
     }
     Ok(())
 }
@@ -587,5 +794,293 @@ mod tests {
             assert_eq!(l.rejected.len(), 1);
         }
         assert_eq!(fd.warned.lock().unwrap().len(), 1);
+    }
+
+    const PILOT: &str = include_str!("../tests/fixtures/caps-v3-cameras-xperia-m2-opole.json");
+
+    fn pilot() -> Value {
+        serde_json::from_str(PILOT).unwrap()
+    }
+
+    fn node_by_id<'a>(doc: &'a Value, local: &str) -> &'a Value {
+        let want = id(local);
+        doc["@graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["@id"] == want)
+            .unwrap_or_else(|| panic!("missing {local}"))
+    }
+
+    fn load_one(doc: &Value, device: &str) -> Loaded {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "frag.json", doc);
+        load_dir(tmp.path(), device, live(), SystemTime::now())
+    }
+
+    #[test]
+    fn xperia_m2_camera_pilot_fragment_is_accepted() {
+        let doc = pilot();
+        vault_doorbell::validate_caps(&doc).unwrap();
+        let l = load_one(&doc, "xperia-m2");
+        assert!(l.rejected.is_empty(), "{:?}", l.rejected);
+        assert_eq!(l.files, ["frag.json"]);
+        assert_eq!(l.nodes.len(), doc["@graph"].as_array().unwrap().len());
+        let standalone = l
+            .nodes
+            .iter()
+            .find(|n| n["@id"] == id("eufy-indoorcam-e220-1"))
+            .unwrap();
+        assert_eq!(standalone["@type"], json!(["Device", "Camera"]));
+
+        // Stale: streamState is a recorded plan, not a live value.
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "frag.json", &doc);
+        let later = SystemTime::now() + Duration::from_secs(DEFAULT_LIVE_SECS + 60);
+        let stale = load_dir(tmp.path(), "xperia-m2", live(), later);
+        assert_eq!(stale.stale, ["frag.json"]);
+        assert!(stale.rejected.is_empty(), "{:?}", stale.rejected);
+        assert_eq!(stale.nodes.len(), l.nodes.len());
+        for node in &stale.nodes {
+            if node["@type"] == "CameraStream" {
+                assert_eq!(node["streamState"], "StreamPlanned", "{}", node["@id"]);
+            }
+        }
+    }
+
+    #[test]
+    fn camera_ownership_follows_references_regardless_of_graph_order() {
+        let mut doc = pilot();
+        // Drop direct streamSoftware so Software is reached only through
+        // streamRelease -> releaseOf, and reverse the graph.
+        for node in doc["@graph"].as_array_mut().unwrap() {
+            if node["@type"] == "CameraStream" {
+                node.as_object_mut().unwrap().remove("streamSoftware");
+            }
+        }
+        doc["@graph"].as_array_mut().unwrap().reverse();
+        vault_doorbell::validate_caps(&doc).unwrap();
+        let l = load_one(&doc, "xperia-m2");
+        assert!(l.rejected.is_empty(), "{:?}", l.rejected);
+        assert_eq!(l.nodes.len(), 12);
+        assert!(l.nodes.iter().any(|n| n["@id"] == id("android-ip-camera")));
+        assert!(l.nodes.iter().any(|n| n["@id"] == id("place-opole")));
+        assert!(l
+            .nodes
+            .iter()
+            .any(|n| n["@type"] == json!(["Device", "Camera"])));
+    }
+
+    #[test]
+    fn proxied_by_array_owns_the_stream_and_its_camera() {
+        let mut doc = pilot();
+        let stream = node_by_id(&doc, "stream-eufy-e220-rtsp").clone();
+        let mut stream = stream;
+        stream["proxiedBy"] = json!([id("someone-else"), id("xperia-m2")]);
+        // Keep only the pieces this stream needs, plus the places it reaches.
+        let keep = [
+            id("place-opole"),
+            id("place-pomaranczowa-7"),
+            id("eufy-indoorcam-e220-1"),
+        ];
+        let mut graph: Vec<Value> = doc["@graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| keep.iter().any(|k| n["@id"] == *k))
+            .cloned()
+            .collect();
+        graph.push(stream);
+        doc["@graph"] = Value::Array(graph);
+        vault_doorbell::validate_caps(&doc).unwrap();
+        let l = load_one(&doc, "xperia-m2");
+        assert!(l.rejected.is_empty(), "{:?}", l.rejected);
+        assert_eq!(l.nodes.len(), 4);
+    }
+
+    #[test]
+    fn unowned_camera_nodes_reject_the_whole_file() {
+        // Stream neither served nor proxied by this device.
+        let mut foreign = pilot();
+        for node in foreign["@graph"].as_array_mut().unwrap() {
+            if node["@id"] == id("stream-eufy-e220-rtsp") {
+                node["servedBy"] = json!(id("eufy-indoorcam-e220-1"));
+                node.as_object_mut().unwrap().remove("proxiedBy");
+            }
+        }
+        // The other eufy stream is still proxied by xperia, so drop it and
+        // keep the foreign one. Simpler: point every stream away from xperia.
+        for node in foreign["@graph"].as_array_mut().unwrap() {
+            if node["@type"] == "CameraStream" {
+                node["servedBy"] = json!(id("other-device"));
+                node.as_object_mut().unwrap().remove("proxiedBy");
+            }
+        }
+        let l = load_one(&foreign, "xperia-m2");
+        assert!(l.files.is_empty());
+        assert_eq!(l.rejected.len(), 1);
+        assert!(l.rejected[0].1.contains("not owned"), "{}", l.rejected[0].1);
+
+        // Unreferenced place.
+        let mut place = pilot();
+        place["@graph"].as_array_mut().unwrap().push(json!({
+            "@id": id("place-elsewhere"),
+            "@type": "Place",
+            "label": "Elsewhere"
+        }));
+        let l = load_one(&place, "xperia-m2");
+        assert!(l.files.is_empty(), "{:?}", l.files);
+        assert!(
+            l.rejected[0].1.contains("place-elsewhere"),
+            "{}",
+            l.rejected[0].1
+        );
+
+        // Unreferenced camera.
+        let mut camera = pilot();
+        camera["@graph"].as_array_mut().unwrap().push(json!({
+            "@id": id("other-rear-camera"),
+            "@type": "Camera",
+            "label": "Other built-in camera",
+            "cameraMount": "BuiltInCamera",
+            "builtInto": id("other-device")
+        }));
+        let l = load_one(&camera, "xperia-m2");
+        assert!(l.files.is_empty());
+        assert!(
+            l.rejected[0].1.contains("other-rear-camera"),
+            "{}",
+            l.rejected[0].1
+        );
+
+        // Unreferenced plain device.
+        let mut device = pilot();
+        device["@graph"].as_array_mut().unwrap().push(json!({
+            "@id": id("other-device"),
+            "@type": "Device",
+            "deviceId": "other-device",
+            "label": "Other device"
+        }));
+        let l = load_one(&device, "xperia-m2");
+        assert!(l.files.is_empty());
+        assert!(
+            l.rejected[0].1.contains("other-device"),
+            "{}",
+            l.rejected[0].1
+        );
+
+        // Unreferenced software.
+        let mut software = pilot();
+        software["@graph"].as_array_mut().unwrap().push(json!({
+            "@id": id("unused-software"),
+            "@type": "Software",
+            "label": "Unused software"
+        }));
+        let l = load_one(&software, "xperia-m2");
+        assert!(l.files.is_empty());
+        assert!(
+            l.rejected[0].1.contains("unused-software"),
+            "{}",
+            l.rejected[0].1
+        );
+    }
+
+    #[test]
+    fn forbidden_type_arrays_are_rejected() {
+        let mut mixed = pilot();
+        let eufy = mixed["@graph"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["@id"] == id("eufy-indoorcam-e220-1"))
+            .unwrap();
+        eufy["@type"] = json!(["Device", "ZenohSession"]);
+        let l = load_one(&mixed, "xperia-m2");
+        assert!(l.files.is_empty(), "mixed forbidden type accepted");
+        assert_eq!(l.rejected.len(), 1);
+
+        let mut zorg = pilot();
+        zorg["@graph"].as_array_mut().unwrap().push(json!({
+            "@id": id("xperia-m2-zorg"),
+            "@type": ["Device", "Phone", "ZorgEdgeDevice"],
+            "deviceId": "xperia-m2",
+            "assimilationStatus": "Assimilated"
+        }));
+        let l = load_one(&zorg, "xperia-m2");
+        assert!(l.files.is_empty(), "zorg member array accepted");
+    }
+
+    #[test]
+    fn credential_bearing_camera_fragments_are_rejected() {
+        let mut url = pilot();
+        let stream = url["@graph"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["@id"] == id("stream-xperia-m2-rear-live"))
+            .unwrap();
+        stream["label"] = json!("rtsp://user:pass@192.168.1.8:8554/live");
+        assert!(vault_doorbell::validate_caps(&url).is_err());
+        let l = load_one(&url, "xperia-m2");
+        assert!(l.files.is_empty());
+        assert!(
+            l.rejected[0].1.contains("not caps v3"),
+            "{}",
+            l.rejected[0].1
+        );
+
+        let mut password = pilot();
+        let stream = password["@graph"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["@id"] == id("stream-xperia-m2-rear-live"))
+            .unwrap();
+        stream["password"] = json!("secret");
+        assert!(vault_doorbell::validate_caps(&password).is_err());
+        let l = load_one(&password, "xperia-m2");
+        assert!(l.files.is_empty());
+
+        let mut token = pilot();
+        let cam = token["@graph"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["@id"] == id("xperia-m2-rear-camera"))
+            .unwrap();
+        cam["comment"] = json!("token=abc123");
+        assert!(vault_doorbell::validate_caps(&token).is_err());
+        let l = load_one(&token, "xperia-m2");
+        assert!(l.files.is_empty());
+    }
+
+    #[test]
+    fn fragment_device_node_does_not_replace_a_built_in_device() {
+        let doc = pilot();
+        let l = load_one(&doc, "xperia-m2");
+        assert!(l.rejected.is_empty(), "{:?}", l.rejected);
+        let device = l
+            .nodes
+            .iter()
+            .find(|n| n["@id"] == id("xperia-m2"))
+            .unwrap()
+            .clone();
+        let mut reply = json!({
+            "@context": CONTEXT_URL,
+            "schemaVersion": SCHEMA_VERSION,
+            "@graph": [{
+                "@id": id("xperia-m2"),
+                "@type": ["Device", "Phone", "ZorgEdgeDevice"],
+                "deviceId": "xperia-m2",
+                "label": "built-in"
+            }]
+        });
+        let before = reply["@graph"][0].clone();
+        let added = merge_into(&mut reply, std::slice::from_ref(&device));
+        assert_eq!(added, 0);
+        assert_eq!(reply["@graph"][0], before);
+        let added = merge_into(&mut reply, &l.nodes);
+        assert_eq!(added, l.nodes.len() - 1);
+        assert_eq!(reply["@graph"][0]["label"], "built-in");
     }
 }

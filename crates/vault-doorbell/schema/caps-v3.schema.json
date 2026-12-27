@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pawelkat.github.io/vault-ontology/schema/caps-v3.schema.json",
   "title": "vault/caps/<device> caps v3 (JSON-LD)",
-  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Ask provider nodes (ChatProvider, CodingAgent; @id vid:agent-<workerId>) and SearchIndex nodes, optional ChatModel nodes, optional WorkerRuntime or WorkerSnapshot nodes and an optional ZenohSession node. schemaVersion is helper-only (the document format version, not a software version and not an RDF predicate). Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime or WorkerSnapshot node reports the effective settings of one doorbell worker (live, optional); WorkerSnapshot requires observedAt, WorkerRuntime does not. runsRelease names SoftwareRelease IRIs and is omitted when unknown. a device without an Ask provider or search index may publish only these nodes. Never put secret values in a worker node. A CodingAgent names its ChatProvider (usesChatProvider) and its doorbell Worker (handledByWorker) by IRI and does not repeat the model, the context size or any path; its software versions are runsRelease on the WorkerSnapshot of that worker. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none. An AgentSyncStatus or HubSyncStatus node says how a device's vault sync is doing (a Snapshot: observedAt is required). A device publishes at most one AgentSyncStatus, and the hub publishes a HubSyncStatus. Hub-only and agent-only fields are not interchangeable. A SoftwareInventory node lists the programs installed on one device as InstalledSoftware nodes: which program, which SoftwareRelease (the only place a version or commit is written), whether it runs. A device has at most one entry per program. A Zorg member node (@id the device IRI, @type Device plus leaf classes from zorg.ttl) says what a device is and does in Zorg, its assimilationStatus, its livelinessKeys and its capabilities; a ZMonitor node says a device runs a service that observes Zorg health (capability ZMonitoring, the sources it observes); a DeviceBridge node is the bridge that answers for devices that cannot publish caps; a HealthCheck node is one probe result for a device or service (a Snapshot: observedAt is required); a ZorgAgent node (IntelligentAgent, AutonomousAgent or ToolWorker, @id vid:agent-<workerId>) is a software actor hosted on the device, and a MaintenanceCheck node (Snapshot, @id the agent's IRI plus -maintenance) lists the entities an agent with the Maintenance capability reached. Documents without these nodes stay valid; a consumer on an older copy of this schema rejects the new node types, so roll consumers out before publishers.",
+  "description": "JSON-LD document advertised on vault/caps/<device>. @graph holds Ask provider nodes (ChatProvider, CodingAgent; @id vid:agent-<workerId>) and SearchIndex nodes, optional ChatModel nodes, optional WorkerRuntime or WorkerSnapshot nodes and an optional ZenohSession node. schemaVersion is helper-only (the document format version, not a software version and not an RDF predicate). Live keys ready, nCtx, maxTokensSuggest are omitted when unknown. The @context URL does not resolve publicly; consumers bundle a local copy. @graph may also hold ChatModel nodes named by servesModel / availableModel (typed, with hostedOn) so the document passes SHACL. A WorkerRuntime or WorkerSnapshot node reports the effective settings of one doorbell worker (live, optional); WorkerSnapshot requires observedAt, WorkerRuntime does not. runsRelease names SoftwareRelease IRIs and is omitted when unknown. a device without an Ask provider or search index may publish only these nodes. Never put secret values in a worker node. A CodingAgent names its ChatProvider (usesChatProvider) and its doorbell Worker (handledByWorker) by IRI and does not repeat the model, the context size or any path; its software versions are runsRelease on the WorkerSnapshot of that worker. A ZenohSession node is the device's live Zenoh session (one per device, not copied onto each worker): role, listen endpoints, connect endpoints, and the routers it is linked to right now. Empty arrays mean none. An AgentSyncStatus or HubSyncStatus node says how a device's vault sync is doing (a Snapshot: observedAt is required). A device publishes at most one AgentSyncStatus, and the hub publishes a HubSyncStatus. Hub-only and agent-only fields are not interchangeable. A SoftwareInventory node lists the programs installed on one device as InstalledSoftware nodes: which program, which SoftwareRelease (the only place a version or commit is written), whether it runs. A device has at most one entry per program. A Zorg member node (@id the device IRI, @type Device plus leaf classes from zorg.ttl) says what a device is and does in Zorg, its assimilationStatus, its livelinessKeys and its capabilities; a ZMonitor node says a device runs a service that observes Zorg health (capability ZMonitoring, the sources it observes); a DeviceBridge node is the bridge that answers for devices that cannot publish caps; a HealthCheck node is one probe result for a device or service (a Snapshot: observedAt is required); a ZorgAgent node (IntelligentAgent, AutonomousAgent or ToolWorker, @id vid:agent-<workerId>) is a software actor hosted on the device, and a MaintenanceCheck node (Snapshot, @id the agent's IRI plus -maintenance) lists the entities an agent with the Maintenance capability reached. Place, Camera and CameraStream nodes (ontology/cameras.ttl) describe where devices and cameras are and which streams a camera offers; a plain Device node carries the device facts they refer to (locatedIn, plannedSubnetRouterFor, model, firmware), and Software and SoftwareRelease nodes type the program named by streamSoftware / streamRelease. Camera endpoints are scheme, port and path only: no string on these nodes may carry URL user info (user:secret@host) or a password, token, key, secret or auth parameter, and no credential field is allowed (additionalProperties is false). Documents without these nodes stay valid; a consumer on an older copy of this schema rejects the new node types, so roll consumers out before publishers.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -1805,6 +1805,700 @@
                   "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$"
                 },
                 "description": "Entities it tried and could not reach. Omit when none failed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "vid:place-<slug>."
+              },
+              "@type": {
+                "const": "Place"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "withinPlace": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The place that directly contains this place (vid:place-pomaranczowa-7 within vid:place-opole)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "deviceId"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The device IRI (vid:xperia-m2). @id is vid: plus deviceId."
+              },
+              "@type": {
+                "const": "Device",
+                "description": "A plain device node. A Zorg member node (@type array with Device, a nature and a role class) keeps its own branch."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "deviceCodename": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]*$"
+              },
+              "usbSerial": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9]+$",
+                "description": "Hardware serial reported over USB. Not a credential."
+              },
+              "plannedSubnetRouterFor": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$"
+                    }
+                  }
+                ]
+              },
+              "locatedIn": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The most specific known place (a Place node of this document)."
+              },
+              "modelNumber": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                "maxLength": 160
+              },
+              "modelAlias": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              },
+              "recordedFirmware": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                "maxLength": 160
+              },
+              "plannedFirmware": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              },
+              "firmwareCandidate": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label",
+              "cameraMount"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[A-Za-z0-9][A-Za-z0-9._-]*$"
+              },
+              "@type": {
+                "oneOf": [
+                  {
+                    "const": "Camera"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "Device",
+                        "Camera"
+                      ]
+                    }
+                  }
+                ],
+                "description": "Camera for a built-in camera; [Device, Camera] for a standalone camera, which is also a device."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "cameraMount": {
+                "enum": [
+                  "BuiltInCamera",
+                  "StandaloneCamera"
+                ]
+              },
+              "builtInto": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "BuiltInCamera only. The host device."
+              },
+              "deviceId": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "StandaloneCamera only. @id is vid: plus deviceId."
+              },
+              "deviceCodename": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]*$"
+              },
+              "usbSerial": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9]+$"
+              },
+              "plannedSubnetRouterFor": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$"
+                    }
+                  }
+                ]
+              },
+              "locatedIn": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/place-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "The most specific known place (a Place node of this document)."
+              },
+              "modelNumber": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                "maxLength": 160
+              },
+              "modelAlias": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              },
+              "recordedFirmware": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                "maxLength": 160
+              },
+              "plannedFirmware": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              },
+              "firmwareCandidate": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "not": {
+                      "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                    },
+                    "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                    "maxLength": 160
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "not": {
+                        "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                      },
+                      "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter.",
+                      "maxLength": 160
+                    }
+                  }
+                ]
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "cameraMount": {
+                      "const": "BuiltInCamera"
+                    }
+                  },
+                  "required": [
+                    "cameraMount"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "builtInto"
+                  ],
+                  "properties": {
+                    "@type": {
+                      "const": "Camera"
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "deviceId"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "deviceCodename"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "usbSerial"
+                        ]
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": [
+                          "plannedSubnetRouterFor"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "cameraMount": {
+                      "const": "StandaloneCamera"
+                    }
+                  },
+                  "required": [
+                    "cameraMount"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "deviceId"
+                  ],
+                  "properties": {
+                    "@type": {
+                      "type": "array",
+                      "contains": {
+                        "const": "Device"
+                      }
+                    }
+                  },
+                  "not": {
+                    "required": [
+                      "builtInto"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label",
+              "streamOf",
+              "streamProtocol"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/stream-[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "vid:stream-<camera-slug>-<endpoint-slug>."
+              },
+              "@type": {
+                "const": "CameraStream"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "streamOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "description": "The camera (a Camera node of this document)."
+              },
+              "streamProtocol": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "ProtocolOnvif",
+                      "ProtocolRtsp",
+                      "ProtocolRtsps"
+                    ]
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "ProtocolOnvif",
+                        "ProtocolRtsp",
+                        "ProtocolRtsps"
+                      ]
+                    }
+                  }
+                ]
+              },
+              "streamState": {
+                "enum": [
+                  "StreamObserved",
+                  "StreamPlanned"
+                ]
+              },
+              "servedBy": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Device that produces the stream."
+              },
+              "proxiedBy": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[a-z0-9]+(-[a-z0-9]+)*$"
+                    }
+                  }
+                ],
+                "description": "Device that relays or routes the stream."
+              },
+              "streamScheme": {
+                "enum": [
+                  "rtsp",
+                  "rtsps",
+                  "http",
+                  "https"
+                ]
+              },
+              "streamPort": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "streamPath": {
+                "type": "string",
+                "pattern": "^/[^\\s@?#]*$",
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Path starting with /, no host, user info, query or fragment."
+              },
+              "streamSoftware": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "description": "vault:Software IRI of the program that serves the stream (a Software node of this document)."
+              },
+              "streamRelease": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/release-[a-z0-9]+(-[a-z0-9.]+)*$",
+                "description": "vault:SoftwareRelease IRI (a SoftwareRelease node of this document)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "label"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[A-Za-z0-9][A-Za-z0-9._-]*$"
+              },
+              "@type": {
+                "const": "Software"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "@id",
+              "@type",
+              "releaseOf",
+              "softwareVersion"
+            ],
+            "properties": {
+              "@id": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/release-[a-z0-9]+(-[a-z0-9.]+)*$"
+              },
+              "@type": {
+                "const": "SoftwareRelease"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "comment": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "([A-Za-z][A-Za-z0-9+.-]*://[^/\\s@]*@)|(^|[\\s/(])[^\\s/:@]+:[^\\s/@]+@|(?i:([?&;,]|^|\\s)(password|passwd|pwd|pass|token|api_?key|authkey|auth_key|key|secret|auth)=)"
+                },
+                "description": "Credential-free text: no URL user info and no password, token, key, secret or auth parameter."
+              },
+              "releaseOf": {
+                "type": "string",
+                "pattern": "^https://pawelkat\\.github\\.io/vault-ontology/id/[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "description": "The vault:Software this release is a version of."
+              },
+              "softwareVersion": {
+                "type": "string",
+                "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+|b[0-9]+)$"
               }
             }
           }

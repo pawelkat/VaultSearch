@@ -570,10 +570,27 @@ query:
   most 32 files of 64 KiB each, read in file-name order.
 - Each file must pass the bundled `caps-v3.schema.json`. Every node must be
   one of `ChatProvider`, `SearchIndex`, `CodingAgent`,
-  `ChatModel`, `WorkerRuntime`, `WorkerSnapshot`, and belong to this device
-  (`hostedOn` is this device, or `publishedOn` is `id/<device>`). One bad node
-  skips the whole file; a skipped file is logged once per version and the
-  reply is still served.
+  `ChatModel`, `WorkerRuntime`, `WorkerSnapshot`, `Place`, `Camera`,
+  `CameraStream`, `Device`, `Software`, `SoftwareRelease`, or a standalone
+  camera whose `@type` is the array `["Device", "Camera"]`. Any other
+  `@type` array is rejected, including a Zorg member node and an array that
+  mixes in a forbidden type such as `ZenohSession`.
+  `ChatProvider`, `SearchIndex`, `CodingAgent`, `ChatModel`,
+  `WorkerRuntime` and `WorkerSnapshot` belong to this device when
+  `hostedOn` is this device, or `publishedOn` is `id/<device>`.
+  Camera-fragment nodes belong to this device by reference inside the same
+  fragment (fixed point, independent of `@graph` order): a `CameraStream`
+  when `servedBy` is this device or `proxiedBy` contains it; a built-in
+  `Camera` when `builtInto` is this device or an owned stream's `streamOf`;
+  a standalone camera when `@id` is this device or an owned stream's
+  `streamOf`; a plain `Device` when `@id` is this device or an owned stream
+  or camera names it (`servedBy`, `proxiedBy`, `builtInto`); a `Place` when
+  an owned node names it (`locatedIn`, `plannedSubnetRouterFor`, or
+  `withinPlace` transitively); `Software` / `SoftwareRelease` when an owned
+  stream or release names it (`streamSoftware`, `streamRelease`,
+  `releaseOf`). One bad node skips the whole file; a skipped file is logged
+  once per version and the reply is still served. `streamState` is not a
+  live key and stays when a fragment is stale.
 - A file not rewritten for `--caps-fragment-live-secs` (default 180) loses
   its live values (`ready`, `activeSessions`, `nCtx`, `maxTokensSuggest`,
   `servesModel`); the rest of its description stays.

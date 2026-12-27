@@ -39,6 +39,14 @@
       "@id": "https://pawelkat.github.io/vault-ontology/zorg#bridgedBy",
       "@type": "@id"
     },
+    "builtInto": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#builtInto",
+      "@type": "@id"
+    },
+    "cameraMount": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#cameraMount",
+      "@type": "@vocab"
+    },
     "capabilities": {
       "@id": "https://pawelkat.github.io/vault-ontology/zorg#hasCapability",
       "@type": "@vocab",
@@ -74,6 +82,9 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#connectEndpoint",
       "@container": "@set"
     },
+    "deviceCodename": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#deviceCodename"
+    },
     "diagMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#diagMode"
     },
@@ -98,6 +109,10 @@
     "finishGraceSecs": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#finishGraceSecs",
       "@type": "xsd:positiveInteger"
+    },
+    "firmwareCandidate": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#firmwareCandidate",
+      "@container": "@set"
     },
     "gitCommit": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#gitCommit"
@@ -153,15 +168,26 @@
       "@id": "https://pawelkat.github.io/vault-ontology/zorg#livelinessKey",
       "@container": "@set"
     },
+    "locatedIn": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#locatedIn",
+      "@type": "@id"
+    },
     "maxTokensSuggest": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#maxTokensSuggest",
       "@type": "xsd:positiveInteger"
+    },
+    "modelAlias": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#modelAlias",
+      "@container": "@set"
     },
     "modelFamily": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#modelFamily"
     },
     "modelId": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#modelId"
+    },
+    "modelNumber": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#modelNumber"
     },
     "nCtx": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#nCtx",
@@ -196,6 +222,15 @@
     "permissionMode": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#permissionMode"
     },
+    "plannedFirmware": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#plannedFirmware",
+      "@container": "@set"
+    },
+    "plannedSubnetRouterFor": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#plannedSubnetRouterFor",
+      "@type": "@id",
+      "@container": "@set"
+    },
     "probeKind": {
       "@id": "https://pawelkat.github.io/vault-ontology/zorg#probeKind",
       "@type": "@vocab"
@@ -211,6 +246,11 @@
     "providesToolKind": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#providesToolKind",
       "@type": "@vocab",
+      "@container": "@set"
+    },
+    "proxiedBy": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#proxiedBy",
+      "@type": "@id",
       "@container": "@set"
     },
     "publishedOn": {
@@ -229,8 +269,15 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ready",
       "@type": "xsd:boolean"
     },
+    "recordedFirmware": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#recordedFirmware"
+    },
     "release": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#installedRelease",
+      "@type": "@id"
+    },
+    "releaseOf": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#releaseOf",
       "@type": "@id"
     },
     "requiresService": {
@@ -259,6 +306,10 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#scope",
       "@type": "@vocab"
     },
+    "servedBy": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#servedBy",
+      "@type": "@id"
+    },
     "servesModel": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#servesModel",
       "@type": "@id"
@@ -271,6 +322,9 @@
       "@id": "https://pawelkat.github.io/vault-ontology/ns#ofSoftware",
       "@type": "@id"
     },
+    "softwareVersion": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#softwareVersion"
+    },
     "startedAt": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#startedAt",
       "@type": "xsd:dateTime"
@@ -278,6 +332,37 @@
     "storedCount": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#storedCount",
       "@type": "xsd:nonNegativeInteger"
+    },
+    "streamOf": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamOf",
+      "@type": "@id"
+    },
+    "streamPath": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamPath"
+    },
+    "streamPort": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamPort",
+      "@type": "xsd:integer"
+    },
+    "streamProtocol": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamProtocol",
+      "@type": "@vocab",
+      "@container": "@set"
+    },
+    "streamRelease": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamRelease",
+      "@type": "@id"
+    },
+    "streamScheme": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamScheme"
+    },
+    "streamSoftware": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamSoftware",
+      "@type": "@id"
+    },
+    "streamState": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#streamState",
+      "@type": "@vocab"
     },
     "syncProgram": {
       "@id": "https://pawelkat.github.io/vault-ontology/ns#syncProgram",
@@ -303,8 +388,15 @@
       "@type": "@id",
       "@container": "@set"
     },
+    "usbSerial": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#usbSerial"
+    },
     "usesChatProvider": {
       "@id": "https://pawelkat.github.io/vault-ontology/zorg#usesChatProvider",
+      "@type": "@id"
+    },
+    "withinPlace": {
+      "@id": "https://pawelkat.github.io/vault-ontology/ns#withinPlace",
       "@type": "@id"
     },
     "workerId": {

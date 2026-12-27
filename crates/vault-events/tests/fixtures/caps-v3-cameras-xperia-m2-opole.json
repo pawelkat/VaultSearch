@@ -1,0 +1,125 @@
+{
+  "@context": "https://pawelkat.github.io/vault-ontology/context/caps-v3.jsonld",
+  "schemaVersion": 3,
+  "@graph": [
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/place-opole",
+      "@type": "Place",
+      "label": "Opole"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/place-pomaranczowa-7",
+      "@type": "Place",
+      "label": "Pomarańczowa 7, Opole",
+      "withinPlace": "https://pawelkat.github.io/vault-ontology/id/place-opole"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "@type": "Device",
+      "deviceId": "xperia-m2",
+      "label": "Sony Xperia M2 LTE (D2303)",
+      "modelNumber": "D2303",
+      "deviceCodename": "eagle",
+      "usbSerial": "ZH8006378L",
+      "locatedIn": "https://pawelkat.github.io/vault-ontology/id/place-opole",
+      "recordedFirmware": "LineageOS 14.1",
+      "plannedFirmware": "Magisk v25.2",
+      "plannedSubnetRouterFor": [
+        "https://pawelkat.github.io/vault-ontology/id/place-opole"
+      ]
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/xperia-m2-rear-camera",
+      "@type": "Camera",
+      "label": "Xperia M2 built-in rear camera",
+      "cameraMount": "BuiltInCamera",
+      "builtInto": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "locatedIn": "https://pawelkat.github.io/vault-ontology/id/place-opole"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/eufy-indoorcam-e220-1",
+      "@type": [
+        "Device",
+        "Camera"
+      ],
+      "deviceId": "eufy-indoorcam-e220-1",
+      "label": "eufy Solo IndoorCam E220 (T8410)",
+      "cameraMount": "StandaloneCamera",
+      "modelNumber": "T8410",
+      "modelAlias": "P24",
+      "locatedIn": "https://pawelkat.github.io/vault-ontology/id/place-pomaranczowa-7",
+      "firmwareCandidate": "Thingino"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/android-ip-camera",
+      "@type": "Software",
+      "label": "Android IP Camera (com.github.digitallyrefined.androidipcamera)"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/release-android-ip-camera-0.24.0",
+      "@type": "SoftwareRelease",
+      "label": "Android IP Camera 0.24.0",
+      "releaseOf": "https://pawelkat.github.io/vault-ontology/id/android-ip-camera",
+      "softwareVersion": "0.24.0"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/stream-xperia-m2-rear-live",
+      "@type": "CameraStream",
+      "label": "Xperia M2 rear camera, RTSPS /live",
+      "streamOf": "https://pawelkat.github.io/vault-ontology/id/xperia-m2-rear-camera",
+      "streamProtocol": "ProtocolRtsps",
+      "streamScheme": "rtsps",
+      "streamPort": 8554,
+      "streamPath": "/live",
+      "servedBy": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "streamSoftware": "https://pawelkat.github.io/vault-ontology/id/android-ip-camera",
+      "streamRelease": "https://pawelkat.github.io/vault-ontology/id/release-android-ip-camera-0.24.0",
+      "streamState": "StreamPlanned"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/stream-xperia-m2-rear-live-sub",
+      "@type": "CameraStream",
+      "label": "Xperia M2 rear camera, RTSPS /live/sub",
+      "streamOf": "https://pawelkat.github.io/vault-ontology/id/xperia-m2-rear-camera",
+      "streamProtocol": "ProtocolRtsps",
+      "streamScheme": "rtsps",
+      "streamPort": 8554,
+      "streamPath": "/live/sub",
+      "servedBy": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "streamSoftware": "https://pawelkat.github.io/vault-ontology/id/android-ip-camera",
+      "streamRelease": "https://pawelkat.github.io/vault-ontology/id/release-android-ip-camera-0.24.0",
+      "streamState": "StreamPlanned"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/stream-xperia-m2-rear-onvif",
+      "@type": "CameraStream",
+      "label": "Xperia M2 rear camera, ONVIF",
+      "streamOf": "https://pawelkat.github.io/vault-ontology/id/xperia-m2-rear-camera",
+      "streamProtocol": "ProtocolOnvif",
+      "servedBy": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "streamSoftware": "https://pawelkat.github.io/vault-ontology/id/android-ip-camera",
+      "streamRelease": "https://pawelkat.github.io/vault-ontology/id/release-android-ip-camera-0.24.0",
+      "streamState": "StreamPlanned"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/stream-eufy-e220-rtsp",
+      "@type": "CameraStream",
+      "label": "eufy E220, RTSP (planned)",
+      "streamOf": "https://pawelkat.github.io/vault-ontology/id/eufy-indoorcam-e220-1",
+      "streamProtocol": "ProtocolRtsp",
+      "servedBy": "https://pawelkat.github.io/vault-ontology/id/eufy-indoorcam-e220-1",
+      "proxiedBy": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "streamState": "StreamPlanned"
+    },
+    {
+      "@id": "https://pawelkat.github.io/vault-ontology/id/stream-eufy-e220-onvif",
+      "@type": "CameraStream",
+      "label": "eufy E220, ONVIF pan/tilt (planned)",
+      "streamOf": "https://pawelkat.github.io/vault-ontology/id/eufy-indoorcam-e220-1",
+      "streamProtocol": "ProtocolOnvif",
+      "servedBy": "https://pawelkat.github.io/vault-ontology/id/eufy-indoorcam-e220-1",
+      "proxiedBy": "https://pawelkat.github.io/vault-ontology/id/xperia-m2",
+      "streamState": "StreamPlanned"
+    }
+  ]
+}
