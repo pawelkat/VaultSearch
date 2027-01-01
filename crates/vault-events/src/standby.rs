@@ -241,6 +241,7 @@ impl ReplicaServer {
         session: &Session,
         name: String,
         store: Arc<Mutex<HubStore>>,
+        audiences: Arc<Mutex<HubAudiences>>,
         history: Arc<History>,
         acks: Arc<Mutex<AckStore>>,
         meta: Arc<Mutex<ReplicaMeta>>,
@@ -272,14 +273,21 @@ impl ReplicaServer {
         {
             let name = name.clone();
             let store = store.clone();
+            let audiences = audiences.clone();
             let meta = meta.clone();
             let reply_key = status_key.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(query) = status_q.recv_async().await {
                     let body = {
                         let s = store.lock().await;
+                        let stamps: Vec<Stamp> = {
+                            let aud = audiences.lock().await;
+                            s.stamps()
+                                .filter(|st| replica_secret_allowed(&aud.policy, &s, &st.path))
+                                .cloned()
+                                .collect()
+                        };
                         let m = meta.lock().await;
-                        let stamps: Vec<Stamp> = s.stamps().cloned().collect();
                         ReplicaStatus {
                             format: 1,
                             hub: name.clone(),
@@ -306,15 +314,19 @@ impl ReplicaServer {
         {
             let name = name.clone();
             let store = store.clone();
+            let audiences = audiences.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(query) = notes_q.recv_async().await {
                     let qk = query.key_expr().clone();
                     let replies: Vec<(String, Vec<u8>)> = {
                         let s = store.lock().await;
+                        let aud = audiences.lock().await;
                         let mut v = Vec::new();
                         if let Ok(p) = key::replica_note_key_to_path(&name, qk.as_str()) {
                             if let Ok(Some(ev)) = s.get(&p) {
-                                v.push((qk.as_str().to_string(), ev.encode()));
+                                if replica_secret_allowed(&aud.policy, &s, &p) {
+                                    v.push((qk.as_str().to_string(), ev.encode()));
+                                }
                             }
                         } else {
                             let paths: Vec<String> = s.stamps().map(|st| st.path.clone()).collect();
@@ -327,7 +339,9 @@ impl ReplicaServer {
                                 };
                                 if ke.intersects(&qk) {
                                     if let Ok(Some(ev)) = s.get(&p) {
-                                        v.push((k, ev.encode()));
+                                        if replica_secret_allowed(&aud.policy, &s, &p) {
+                                            v.push((k, ev.encode()));
+                                        }
                                     }
                                 }
                             }
@@ -347,6 +361,7 @@ impl ReplicaServer {
         {
             let name = name.clone();
             let history = history.clone();
+            let audiences = audiences.clone();
             let acks = acks.clone();
             let store = store.clone();
             tasks.push(tokio::spawn(async move {
@@ -360,6 +375,13 @@ impl ReplicaServer {
                     let Ok(path) = key::replica_history_key_to_path(&name, &qk) else {
                         continue;
                     };
+                    if crate::secret_sync::is_secret_path(&path) {
+                        let s = store.lock().await;
+                        let aud = audiences.lock().await;
+                        if !replica_secret_allowed(&aud.policy, &s, &path) {
+                            continue;
+                        }
+                    }
                     let entries = history.query(&path, limit).unwrap_or_default();
                     let current_sha = {
                         let s = store.lock().await;
@@ -410,6 +432,8 @@ impl ReplicaServer {
         // 5. Unfiltered blob chunks
         {
             let blobs = store.lock().await.blobs().clone();
+            let store = store.clone();
+            let audiences = audiences.clone();
             let name = name.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(query) = blob_q.recv_async().await {
@@ -422,6 +446,25 @@ impl ReplicaServer {
                         .get("cs")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(blob::DEFAULT_CHUNK_SIZE);
+                    let secret_blocked = {
+                        let s = store.lock().await;
+                        let paths: Vec<&str> = s
+                            .stamps()
+                            .filter(|st| !st.deleted && st.sha256 == sha)
+                            .map(|st| st.path.as_str())
+                            .collect();
+                        if paths.iter().any(|p| crate::secret_sync::is_secret_path(p)) {
+                            let aud = audiences.lock().await;
+                            !paths
+                                .iter()
+                                .any(|p| replica_secret_allowed(&aud.policy, &s, p))
+                        } else {
+                            false
+                        }
+                    };
+                    if secret_blocked {
+                        continue;
+                    }
                     if let Ok(Some((bytes, _total))) = blobs.read_chunk_sized(&sha, idx, cs) {
                         if let Err(e) = query.reply(qk.as_str(), bytes).await {
                             tracing::warn!("replica blob reply failed: {e}");
@@ -434,6 +477,22 @@ impl ReplicaServer {
         tracing::info!("replica endpoint declared on {status_key}");
         Ok(ReplicaServer { tasks })
     }
+}
+
+/// Replica endpoints skip zone membership (trusted hub-to-hub replication),
+/// but still refuse secrets that may not be distributed at all.
+fn replica_secret_allowed(policy: &Policy, store: &HubStore, path: &str) -> bool {
+    if !crate::secret_sync::is_secret_path(path) {
+        return true;
+    }
+    let result = match store.stamp(path) {
+        Some(_) => match store.get(path) {
+            Ok(Some(ev)) => policy.check_stored_secret(&ev, store),
+            _ => Err("stored event is unavailable"),
+        },
+        None => policy.check_secret(path, None, false),
+    };
+    crate::secret_sync::allow(path, result, "replica")
 }
 
 /// Chunk source that pulls unfiltered chunks from a peer hub's
@@ -714,6 +773,28 @@ pub async fn replicate_stamps(
         };
         sum.fetched += 1;
 
+        // Refuse secrets in unknown zones (and invalid inline content) before
+        // pulling any blob bytes.
+        if crate::secret_sync::is_secret_path(&ev.stamp.path) {
+            let allowed = {
+                let aud = audiences.lock().await;
+                let result = if ev.is_blob_ref() {
+                    aud.policy.check_secret(&ev.stamp.path, None, false)
+                } else {
+                    aud.policy.check_secret(
+                        &ev.stamp.path,
+                        ev.content.as_deref(),
+                        !ev.stamp.deleted,
+                    )
+                };
+                crate::secret_sync::allow(&ev.stamp.path, result, "replication")
+            };
+            if !allowed {
+                // Deliberate refusal: don't prevent the standby from finishing.
+                continue;
+            }
+        }
+
         // Pull blob bytes before offering a blob ref.
         if ev.is_blob_ref() {
             let (have, blobs) = {
@@ -776,6 +857,16 @@ pub async fn replicate_stamps(
         // Offer into local HubStore (never deletes missing paths).
         let (stored, replaced) = {
             let mut s = store.lock().await;
+            if crate::secret_sync::is_secret_path(&ev.stamp.path) {
+                let aud = audiences.lock().await;
+                if !crate::secret_sync::allow(
+                    &ev.stamp.path,
+                    aud.policy.check_stored_secret(&ev, &s),
+                    "replication",
+                ) {
+                    continue;
+                }
+            }
             let replaced = s.stamp(&ev.stamp.path).cloned();
             let res = s.offer(&ev);
             if matches!(res, Ok(true)) {

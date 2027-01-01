@@ -206,6 +206,14 @@ impl AgentCore {
     /// Resolve the audience of a local vault file (conflict copies inherit
     /// their original note's audience when present).
     pub fn audience_for_local(&self, rel: &str) -> ResolvedAudience {
+        if crate::secret_sync::is_secret_path(rel) {
+            let head = self
+                .fs
+                .abs(rel)
+                .ok()
+                .and_then(|abs| crate::secret_sync::file_head(&abs));
+            return self.policy.effective_audience(rel, head.as_deref());
+        }
         if let Some(orig) = conflict::original_path_of(rel) {
             if let Ok(abs) = self.fs.abs(&orig) {
                 if abs.is_file() {
@@ -230,6 +238,30 @@ impl AgentCore {
     /// Resolve the audience of an incoming `NoteEvent` (conflict copies inherit
     /// their original note's audience when present locally).
     pub fn audience_for_event(&self, ev: &NoteEvent, src: Option<&Path>) -> ResolvedAudience {
+        if crate::secret_sync::is_secret_path(&ev.stamp.path) {
+            // The local policy decides; a sender-supplied audience or conflict
+            // origin never widens a secret.
+            let path = &ev.stamp.path;
+            if ev.stamp.deleted {
+                return self.policy.effective_audience(path, None);
+            }
+            if let Some(c) = &ev.content {
+                if !c.starts_with(crate::secret_sync::AGE_HEADER) {
+                    return self.policy.effective_audience(path, Some(c));
+                }
+            }
+            // The source file is what apply_incoming writes when present.
+            if let Some(p) = src {
+                let head = crate::secret_sync::file_head(p).unwrap_or_default();
+                return self.policy.effective_audience(path, Some(&head));
+            }
+            if let Some(c) = &ev.content {
+                return self.policy.effective_audience(path, Some(c));
+            }
+            // Blob bytes have not been fetched yet: check the folder now and
+            // the content when applying.
+            return self.policy.effective_audience(path, None);
+        }
         if let Some(targets) = &ev.audience {
             if !targets.is_empty() {
                 return ResolvedAudience {
@@ -259,6 +291,32 @@ impl AgentCore {
         };
         self.policy
             .effective_audience(&ev.stamp.path, head.as_deref())
+    }
+
+    /// Final guard before an event is published or its blob is made available.
+    pub fn can_publish_secret(&self, ev: &NoteEvent) -> bool {
+        let path = &ev.stamp.path;
+        if !crate::secret_sync::is_secret_path(path) {
+            return true;
+        }
+        let head;
+        let content: Option<&[u8]> = if ev.stamp.deleted {
+            None
+        } else if let Some(c) = &ev.content {
+            Some(c)
+        } else {
+            head = self
+                .fs
+                .abs(path)
+                .ok()
+                .and_then(|abs| crate::secret_sync::file_head(&abs));
+            head.as_deref()
+        };
+        crate::secret_sync::allow(
+            path,
+            self.policy.check_secret(path, content, !ev.stamp.deleted),
+            "agent publish",
+        )
     }
 
     /// Whether this device is allowed to hold `ev`.
@@ -304,7 +362,17 @@ impl AgentCore {
             .collect();
         let mut removed = Vec::new();
         for p in paths {
-            let aud = self.audience_for_local(&p);
+            if crate::secret_sync::is_secret_path(&p) && self.policy.secret_zone(&p).is_err() {
+                // Keep the local copy: refusing to distribute it must not
+                // destroy the only copy of the file.
+                let _ = self.policy.effective_audience(&p, None);
+                continue;
+            }
+            let aud = if crate::secret_sync::is_secret_path(&p) {
+                self.policy.effective_audience(&p, None)
+            } else {
+                self.audience_for_local(&p)
+            };
             if !self.policy.is_device_allowed(&self.device, &aud) && self.revoke_local(&p)? {
                 tracing::info!(
                     "policy prune: removed local {p} (not in audience for {})",
@@ -347,6 +415,12 @@ impl AgentCore {
             tracing::debug!("ignoring event for ignored path {path}");
             return Ok(out);
         }
+        if crate::secret_sync::is_secret_path(&path) {
+            // Refuse the invalid event without deleting any local file.
+            if self.audience_for_event(ev, src).targets.is_empty() {
+                return Ok(out);
+            }
+        }
         if !self.is_event_allowed(ev, src) {
             let removed = self.revoke_local(&path)?;
             if removed {
@@ -364,6 +438,27 @@ impl AgentCore {
             return Ok(out);
         }
         let look = self.fs.inspect(&path)?;
+        if crate::secret_sync::is_secret_path(&path)
+            && !ev.stamp.deleted
+            && ev.is_blob_ref()
+            && src.is_none()
+            && look.sha() == Some(ev.stamp.sha256.as_str())
+        {
+            // The local file already holds these bytes, so they are not
+            // fetched again.
+            let head = self
+                .fs
+                .abs(&path)
+                .ok()
+                .and_then(|abs| crate::secret_sync::file_head(&abs));
+            if !crate::secret_sync::allow(
+                &path,
+                crate::secret_sync::check_content(head.as_deref()),
+                "agent",
+            ) {
+                return Ok(out);
+            }
+        }
         if let Inspect::Skipped(why) = &look {
             tracing::warn!("not applying event for {path}: local file is {why}");
             return Ok(out);
@@ -648,6 +743,25 @@ impl AgentCore {
                 if !e.stamp.deleted && e.mtime_ms == Some(st.0) && e.size == Some(st.1) {
                     return Ok(None);
                 }
+            }
+        }
+        if crate::secret_sync::is_secret_path(rel) {
+            let result = match self.fs.inspect(rel)? {
+                Inspect::Present { .. } => {
+                    let head = self
+                        .fs
+                        .abs(rel)
+                        .ok()
+                        .and_then(|abs| crate::secret_sync::file_head(&abs));
+                    self.policy.check_secret(rel, head.as_deref(), true)
+                }
+                Inspect::Absent => self.policy.check_secret(rel, None, false),
+                Inspect::Skipped(_) => Ok(()),
+            };
+            if !crate::secret_sync::allow(rel, result, "agent") {
+                // Keep the local file. A later scan retries if the zone becomes
+                // available or the content is replaced with ciphertext.
+                return Ok(None);
             }
         }
         let prev = entry.as_ref().map(|e| &e.stamp);
@@ -1283,6 +1397,9 @@ pub type Shutdown = tokio::sync::watch::Receiver<bool>;
 /// reference and stays in the outgoing cache for the hub to pull.
 async fn publish_all(link: &Link, core: &AgentCore, evs: &[NoteEvent]) {
     for ev in evs {
+        if !core.can_publish_secret(ev) {
+            continue;
+        }
         let t = &link.transfer;
         let abs = link.vault.join(&ev.stamp.path);
         let (wire, note) = if ev.is_blob_ref() {
@@ -2116,6 +2233,24 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 let auth_policy = auth_policy.clone();
                 let auth_vault = auth_vault.clone();
                 async move {
+                    if let Some(rel) = auth_names.name(&sha) {
+                        if crate::secret_sync::is_secret_path(&rel) {
+                            let pol = auth_policy.read().expect("agent policy lock").clone();
+                            let head = auth_names.head(&sha);
+                            if !crate::secret_sync::allow(
+                                &rel,
+                                pol.check_secret(&rel, head.as_deref(), true),
+                                "agent blob",
+                            ) {
+                                return false;
+                            }
+                            if requester == "hub" {
+                                return true;
+                            }
+                            let aud = pol.effective_audience(&rel, head.as_deref());
+                            return pol.is_device_allowed(&requester, &aud);
+                        }
+                    }
                     if requester == "hub" {
                         return true;
                     }
@@ -2233,6 +2368,9 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
                 let k = sample.key_expr().as_str().to_string();
                 let bytes = sample.payload().to_bytes();
                 match NoteEvent::decode(&bytes, Some(&k)) {
+                    Ok(ev)
+                        if crate::secret_sync::is_secret_path(&ev.stamp.path)
+                            && core.audience_for_event(&ev, None).targets.is_empty() => {}
                     Ok(ev) if ev.is_blob_ref() && !core.is_event_allowed(&ev, None) => {
                         if let Ok(true) = core.revoke_local(&ev.stamp.path) {
                             tracing::info!(

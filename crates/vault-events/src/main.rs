@@ -10,8 +10,8 @@ use tracing_subscriber::EnvFilter;
 use std::io::Read;
 
 use vault_events::{
-    ack, agent, beacon, blob, caps, caps_fragments, claims, event, hub, key, net, presence, vault,
-    zenoh_caps,
+    ack, agent, beacon, blob, caps, caps_fragments, claims, event, hub, key, net, presence, secret,
+    vault, zenoh_caps,
 };
 
 #[derive(Parser)]
@@ -510,6 +510,10 @@ enum Cmd {
         #[arg(long, default_value_t = 30, requires = "wait")]
         timeout_secs: u64,
     },
+    /// Encrypted secrets (age) under `Secrets/<zone>/<area>/<name>.age`.
+    /// Plaintext is only ever printed to stdout by `secret get`.
+    #[command(subcommand)]
+    Secret(SecretCmd),
     /// List or switch this host's llama-server model, with the same
     /// allowlist, quiet hours, lock, and rollback as the `LlamaSwitch`
     /// doorbell worker. Runs locally; no Zenoh, no callback, no result note.
@@ -526,6 +530,79 @@ enum Cmd {
         connect: Vec<String>,
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Create this device's age identity if missing
+    /// (~/.config/vault-secrets/identity.txt, mode 0600; override with
+    /// $VAULT_SECRETS_IDENTITY). Prints only the public key and the Turtle
+    /// line to add to the device in the ontology. Never prints the private key.
+    Keygen {
+        /// Device id or CURIE for the Turtle line, e.g. `s24` or `vid:s24`.
+        #[arg(long)]
+        device: Option<String>,
+        /// Identity file (default ~/.config/vault-secrets/identity.txt).
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    /// List the devices and age public keys that a secret path's zone resolves to.
+    Recipients {
+        /// Vault-relative path, e.g. `Secrets/zone-pawel/cameras/xperia-m2.age`.
+        path: String,
+        /// Vault root. Default: VAULT_LOCAL from the vault-rclone config.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Encrypt a username/password to the zone's recipients and write it
+    /// through the normal vault write path (claim + atomic write, published by
+    /// the agent). The password is read from stdin, or from a no-echo prompt
+    /// when stdin is a terminal. It is never taken from the command line.
+    Put {
+        /// Vault-relative path under Secrets/, ending in .age.
+        path: String,
+        #[arg(long)]
+        username: String,
+        /// Optional non-secret note stored inside the encrypted JSON.
+        #[arg(long)]
+        note: Option<String>,
+        /// Writer name. Default: $VAULT_EVENTS_WRITER.
+        #[arg(long = "as", alias = "writer")]
+        as_name: Option<String>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Decrypt a secret with this device's identity and print it to STDOUT.
+    /// Warning: the output is plaintext; do not redirect it into the vault,
+    /// logs or files. Without --field the JSON {username, password, note?} is printed.
+    Get {
+        path: String,
+        /// Print only one field: username, password or note.
+        #[arg(long)]
+        field: Option<String>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Re-encrypt one secret (or every Secrets/**/*.age with --all) to the
+    /// zone's current recipients. Reports devices added or removed and warns
+    /// that passwords must be rotated when a device lost access.
+    Rekey {
+        path: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long = "as", alias = "writer")]
+        as_name: Option<String>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -606,6 +683,124 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn secret_vault_root(vault: Option<PathBuf>) -> Result<PathBuf, net::BoxError> {
+    match vault {
+        Some(v) => Ok(v),
+        None => Ok(vault_rclone::Config::load(None)?
+            .require_local()?
+            .to_path_buf()),
+    }
+}
+
+fn secret_writer(as_name: Option<String>) -> Result<String, net::BoxError> {
+    let name = as_name
+        .or_else(|| std::env::var("VAULT_EVENTS_WRITER").ok())
+        .filter(|s| !s.is_empty())
+        .ok_or("give --as <name> or set VAULT_EVENTS_WRITER")?;
+    if !claims::valid_writer_name(&name) {
+        return Err(format!("writer {name:?}: use [A-Za-z0-9._-], max 32").into());
+    }
+    Ok(name)
+}
+
+fn run_secret(op: SecretCmd) -> Result<(), net::BoxError> {
+    match op {
+        SecretCmd::Keygen { device, identity } => {
+            let path = identity.unwrap_or_else(secret::default_identity_path);
+            let out = secret::keygen(&path)?;
+            let dev = device
+                .as_deref()
+                .map(secret::device_curie)
+                .unwrap_or_else(|| "vid:<device>".to_string());
+            println!("{}", out.public_key);
+            println!("{dev} vault:agePublicKey \"{}\" .", out.public_key);
+            eprintln!(
+                "{} identity {}",
+                if out.created { "created" } else { "existing" },
+                path.display()
+            );
+        }
+        SecretCmd::Recipients { path, vault } => {
+            let root = secret_vault_root(vault)?;
+            let ont = secret::SecretOntology::load_from_vault(&root)?;
+            print!("{}", secret::recipients_report(&ont, &path)?);
+        }
+        SecretCmd::Put {
+            path,
+            username,
+            note,
+            as_name,
+            vault,
+            state_dir,
+        } => {
+            secret::validate_secret_path(&path)?;
+            let writer = secret_writer(as_name)?;
+            let root = secret_vault_root(vault)?;
+            let ont = secret::SecretOntology::load_from_vault(&root)?;
+            let password = secret::read_password(secret::stdin_is_tty())?;
+            let ctx = secret::WriteCtx {
+                vault_root: root,
+                state_dir: state_dir.unwrap_or_else(|| default_share().join("agent")),
+                writer,
+            };
+            println!(
+                "{}",
+                secret::put(
+                    &ctx,
+                    &ont,
+                    secret::PutArgs {
+                        path,
+                        username,
+                        note
+                    },
+                    password
+                )?
+            );
+        }
+        SecretCmd::Get {
+            path,
+            field,
+            identity,
+            vault,
+        } => {
+            let root = secret_vault_root(vault)?;
+            let id = identity.unwrap_or_else(secret::default_identity_path);
+            let out = secret::get(&root, &id, &path, field.as_deref())?;
+            println!("{out}");
+        }
+        SecretCmd::Rekey {
+            path,
+            all,
+            as_name,
+            identity,
+            vault,
+            state_dir,
+        } => {
+            if all == path.is_some() {
+                return Err("give exactly one of <path> or --all".into());
+            }
+            let writer = secret_writer(as_name)?;
+            let root = secret_vault_root(vault)?;
+            let ont = secret::SecretOntology::load_from_vault(&root)?;
+            let id = identity.unwrap_or_else(secret::default_identity_path);
+            let ctx = secret::WriteCtx {
+                vault_root: root,
+                state_dir: state_dir.unwrap_or_else(|| default_share().join("agent")),
+                writer,
+            };
+            let (report, warn) = match path {
+                Some(p) => secret::rekey_one(&ctx, &ont, &id, &p)?,
+                None => secret::rekey_all(&ctx, &ont, &id)?,
+            };
+            println!("{report}");
+            if warn {
+                return Err("rekey finished with warnings or errors (see above)".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<(), net::BoxError> {
@@ -1250,6 +1445,7 @@ async fn run(cli: Cli) -> Result<(), net::BoxError> {
             println!("put {key}");
             Ok(())
         }
+        Cmd::Secret(op) => run_secret(op),
         Cmd::Llama(op) => {
             let switch = vault_doorbell::load_llama()?;
             let body = match op {
