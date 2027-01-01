@@ -415,6 +415,19 @@ async fn ingest(
 ) -> bool {
     let (stored, replaced, inline_max, pol_status) = {
         let mut st = store.lock().await;
+        if crate::secret_sync::is_secret_path(&ev.stamp.path) {
+            let allowed = {
+                let aud = audiences.lock().await;
+                crate::secret_sync::allow(
+                    &ev.stamp.path,
+                    aud.policy.check_stored_secret(ev, &st),
+                    "hub",
+                )
+            };
+            if !allowed {
+                return false;
+            }
+        }
         let replaced = st.stamp(&ev.stamp.path).cloned();
         let res = st.offer(ev);
         let mut pol_status: Option<(bool, usize)> = None;
@@ -594,6 +607,7 @@ pub async fn run(
         &session,
         opts.name.clone(),
         store.clone(),
+        audiences.clone(),
         history.clone(),
         acks.clone(),
         meta.clone(),
@@ -846,7 +860,19 @@ pub async fn run(
                     Ok(ev) if ev.is_blob_ref() => {
                         let (want, have, blobs) = {
                             let st = store.lock().await;
-                            (st.would_store(&ev.stamp), st.blobs().has(&ev.stamp.sha256), st.blobs().clone())
+                            {
+                                let secret_ok = if crate::secret_sync::is_secret_path(&ev.stamp.path) {
+                                    let aud = audiences.lock().await;
+                                    crate::secret_sync::allow(
+                                        &ev.stamp.path,
+                                        aud.policy.check_secret(&ev.stamp.path, None, false),
+                                        "hub",
+                                    )
+                                } else {
+                                    true
+                                };
+                                (secret_ok && st.would_store(&ev.stamp), st.blobs().has(&ev.stamp.sha256), st.blobs().clone())
+                            }
                         };
                         let sha = ev.stamp.sha256.clone();
                         if !want {
@@ -870,6 +896,19 @@ pub async fn run(
                             tokio::spawn(async move {
                                 let res = blob::fetch_file(&src, &dir, &sha, &info, &topts).await;
                                 let done = match res {
+                                    Ok(f)
+                                        if crate::secret_sync::is_secret_path(&ev.stamp.path)
+                                            && !crate::secret_sync::allow(
+                                                &ev.stamp.path,
+                                                crate::secret_sync::check_content(
+                                                    crate::secret_sync::file_head(&f.path).as_deref()
+                                                ),
+                                                "hub blob",
+                                            ) =>
+                                    {
+                                        f.discard();
+                                        None
+                                    }
                                     Ok(f) => match blobs.put_file(&sha, &f.path, false) {
                                         Ok(_) => {
                                             tracing::info!(
@@ -1499,5 +1538,99 @@ mod tests {
             stored_line(&old),
             "stored a.md v2 from s24 by - (-) (delete)"
         );
+    }
+
+    #[test]
+    fn hub_ingest_refuses_unknown_zones_and_plaintext_secrets() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Mutex::new(HubStore::open_with(t.path(), 100, 4096).unwrap());
+        let history = History::open(t.path());
+        let audiences = Mutex::new(HubAudiences::new(crate::secret_sync::tests::policy()));
+        let meta = Mutex::new(ReplicaMeta::new(HubRole::Primary, "test", true));
+        let dir = t.path().to_path_buf();
+        let cipher = crate::secret_sync::tests::CIPHER;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let send = |ev: NoteEvent| {
+                let (store, history, audiences, meta, dir) =
+                    (&store, &history, &audiences, &meta, &dir);
+                async move { ingest(store, history, audiences, meta, Some(dir), &ev).await }
+            };
+            let good = "Secrets/zone-pawel/good.age";
+            assert!(send(NoteEvent::put(good, cipher.to_vec(), "s24", 1, None, 1)).await);
+            let refused = [
+                NoteEvent::put("Secrets/unknown/x.age", cipher.to_vec(), "s24", 1, None, 1),
+                NoteEvent::put(
+                    "Secrets/zone-pawel/plain.age",
+                    b"dummy".to_vec(),
+                    "s24",
+                    1,
+                    None,
+                    1,
+                ),
+                NoteEvent::put(good, b"dummy".to_vec(), "s24", 2, None, 2),
+                NoteEvent::delete("Secrets/unknown/x.age", "s24", 2, None, 2),
+            ];
+            for ev in &refused {
+                assert!(!send(ev.clone()).await, "{}", ev.stamp.path);
+            }
+            let mut big = cipher.to_vec();
+            big.resize(300, 3);
+            let good_blob =
+                NoteEvent::put("Secrets/zone-pawel/big.age", big.clone(), "s24", 1, None, 1)
+                    .to_blob_ref(100, 4096)
+                    .unwrap();
+            let bad_bytes = vec![9u8; 300];
+            let bad_blob = NoteEvent::put(
+                "Secrets/zone-pawel/bad.age",
+                bad_bytes.clone(),
+                "s24",
+                1,
+                None,
+                1,
+            )
+            .to_blob_ref(100, 4096)
+            .unwrap();
+            {
+                let s = store.lock().await;
+                s.blobs().put(&big).unwrap();
+                s.blobs().put(&bad_bytes).unwrap();
+            }
+            assert!(send(good_blob).await);
+            assert!(!send(bad_blob.clone()).await);
+            assert!(
+                send(NoteEvent::put(
+                    "Notes/public.md",
+                    b"public".to_vec(),
+                    "s24",
+                    1,
+                    None,
+                    1
+                ))
+                .await
+            );
+
+            let s = store.lock().await;
+            assert!(s.stamp("Secrets/unknown/x.age").is_none());
+            assert!(s.stamp("Secrets/zone-pawel/plain.age").is_none());
+            assert!(s.stamp(&bad_blob.stamp.path).is_none());
+            assert_eq!(
+                s.get(good).unwrap().unwrap().content.as_deref(),
+                Some(cipher)
+            );
+            assert_eq!(history.query(good, 10).unwrap().len(), 1);
+            assert!(history
+                .query("Secrets/unknown/x.age", 10)
+                .unwrap()
+                .is_empty());
+            drop(s);
+            assert!(
+                send(NoteEvent::delete(good, "s24", 3, None, 3)).await,
+                "deletions in known zones propagate"
+            );
+        });
     }
 }

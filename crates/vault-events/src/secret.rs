@@ -12,7 +12,7 @@
 //! `vault:agePublicKey "age1..."`. The zone segment matches the zone IRI's
 //! local name (`zone-pawel`) or its `vault:zoneSlug` (`pawel`).
 //!
-//! The ontology only ever holds pointers (`vault:credentialRef`) and public
+//! The ontology only ever holds pointers (`vault:encryptedSecretRef`) and public
 //! keys (`vault:agePublicKey`). Plaintext exists only in memory and on stdout
 //! of `secret get`; nothing here logs secret values.
 

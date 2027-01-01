@@ -625,6 +625,11 @@ impl Policy {
         path: &str,
         content: Option<&[u8]>,
     ) -> Result<ResolvedAudience, PolicyError> {
+        // Secrets belong exclusively to the zone named by their folder.
+        // No folder rule or frontmatter can widen this audience.
+        if crate::secret_sync::is_secret_path(path) {
+            return Ok(self.secret_audience(path, content));
+        }
         let rule = self.deepest_rule(path);
         let default_targets = self.folder_default_targets(path, rule);
 
@@ -912,6 +917,11 @@ impl HubAudiences {
         let old = std::mem::take(&mut self.audiences);
 
         for p in live_regular {
+            if crate::secret_sync::is_secret_path(&p) {
+                let aud = self.policy.stored_secret_audience(&p, store);
+                self.audiences.insert(p, aud);
+                continue;
+            }
             if let Ok(Some(ev)) = store.get(&p) {
                 let bytes = read_event_head(&ev, store);
                 let aud = self.policy.effective_audience(&p, bytes.as_deref());
@@ -920,6 +930,11 @@ impl HubAudiences {
         }
 
         for p in live_conflicts {
+            if crate::secret_sync::is_secret_path(&p) {
+                let aud = self.policy.stored_secret_audience(&p, store);
+                self.audiences.insert(p, aud);
+                continue;
+            }
             if let Ok(Some(ev)) = store.get(&p) {
                 let aud = self.resolve_conflict_from_store(&ev, store);
                 self.audiences.insert(p, aud);
@@ -927,6 +942,11 @@ impl HubAudiences {
         }
 
         for p in tombstones {
+            if crate::secret_sync::is_secret_path(&p) {
+                let aud = self.policy.stored_secret_audience(&p, store);
+                self.audiences.insert(p, aud);
+                continue;
+            }
             if let Some(prev) = old.get(&p) {
                 self.audiences.insert(p, prev.clone());
             } else if let Some(orig) = conflict::original_path_of(&p) {
@@ -946,6 +966,12 @@ impl HubAudiences {
     /// Update the cached audience when `ev` is stored by the hub.
     pub fn on_stored(&mut self, ev: &NoteEvent, store: &HubStore) {
         let path = &ev.stamp.path;
+        if crate::secret_sync::is_secret_path(path) {
+            let aud = self.policy.stored_secret_audience(path, store);
+            self.audiences.insert(path.clone(), aud);
+            return;
+        }
+
         if ev.stamp.deleted {
             // Preserve the last known audience so tombstones of restricted
             // notes never leak to unauthorized peers.
@@ -973,6 +999,7 @@ impl HubAudiences {
         let children: Vec<String> = self
             .audiences
             .keys()
+            .filter(|k| !crate::secret_sync::is_secret_path(k))
             .filter(|k| conflict::original_path_of(k).as_deref() == Some(path.as_str()))
             .cloned()
             .collect();
@@ -984,6 +1011,9 @@ impl HubAudiences {
     /// Look up the resolved audience for `path`, falling back to folder rules
     /// if `path` is not cached.
     pub fn audience_of(&self, path: &str) -> ResolvedAudience {
+        if crate::secret_sync::is_secret_path(path) && !self.audiences.contains_key(path) {
+            return self.policy.effective_audience(path, None);
+        }
         if let Some(a) = self.audiences.get(path) {
             return a.clone();
         }
@@ -998,6 +1028,14 @@ impl HubAudiences {
     /// Whether `device_id` is allowed to access `path`.
     pub fn is_allowed(&self, device_id: &str, path: &str) -> bool {
         let aud = self.audience_of(path);
+        if crate::secret_sync::is_secret_path(path) && aud.targets.is_empty() {
+            tracing::warn!(
+                "{}: refusing to distribute secret to {}: unknown zone or content is not age ciphertext",
+                path.escape_debug(),
+                device_id
+            );
+            return false;
+        }
         self.policy.is_device_allowed(device_id, &aud)
     }
 

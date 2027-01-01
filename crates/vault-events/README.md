@@ -242,6 +242,16 @@ ancestor (a stale fast-forward, e.g. local v1 vs incoming v3). Files above the i
 (1 MiB) up to `--max-bytes` sync as blob references plus chunks; larger
 files stay on the Drive fallback path.
 
+### Encrypted secrets
+
+Files under `Secrets/<zone>/` sync only to the zone named by that folder.
+The folder is the zone IRI's local name (`zone-pawel`), `zone-` followed by
+`vault:zoneSlug`, or the slug itself. Unknown or ambiguous folders are refused
+with a warning and never fall back to `vid:zone-all`. Live files must start
+with `age-encryption.org/v1`; deletions in known zones still propagate.
+The agent, hub and standby replication all enforce these rules. Ontology
+entries point to these files with `vault:encryptedSecretRef`.
+
 ## Hub
 
 ```bash

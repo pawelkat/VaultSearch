@@ -497,6 +497,21 @@ impl OutgoingCache {
         }
     }
 
+    /// First bytes of a cached blob, read from the same source that serves it.
+    pub fn head(&self, sha: &str) -> Option<Vec<u8>> {
+        let q = self.inner.lock().expect("cache lock");
+        let e = q.iter().find(|(s, _, _)| s == sha)?;
+        match &e.1 {
+            CacheBody::Bytes(b) => Some(
+                b.iter()
+                    .take(crate::secret_sync::AGE_HEADER.len())
+                    .copied()
+                    .collect(),
+            ),
+            CacheBody::File { path, .. } => crate::secret_sync::file_head(path),
+        }
+    }
+
     pub fn chunk(&self, sha: &str, i: u64, chunk_size: u64) -> Option<Vec<u8>> {
         self.chunk_sized(sha, i, chunk_size).map(|(b, _)| b)
     }
