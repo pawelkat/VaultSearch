@@ -29,6 +29,10 @@ pub enum GraphSourceKind {
 /// Vault-relative path the graph ingests. Hidden components are rejected.
 /// `.ttl` is included. Embedding still uses markdown-only `indexable_path`.
 pub fn graph_source_kind(rel: &str) -> Option<GraphSourceKind> {
+    // Encrypted secrets are never indexed into the graph.
+    if rel == "Secrets" || rel.starts_with("Secrets/") {
+        return None;
+    }
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
         return None;
     }
@@ -720,6 +724,9 @@ mod tests {
         assert_eq!(graph_source_kind("Notes/.secret.md"), None);
         assert_eq!(graph_source_kind("Notes/A.txt"), None);
         assert_eq!(graph_source_kind("../x.md"), None);
+        // Encrypted secrets are never indexed into the graph.
+        assert_eq!(graph_source_kind("Secrets/zone-pawel/cameras/x.md"), None);
+        assert_eq!(graph_source_kind("Secrets/zone-pawel/x.ttl"), None);
     }
 
     #[test]

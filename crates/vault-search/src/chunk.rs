@@ -15,8 +15,17 @@ pub struct Chunk {
     pub text: String,
 }
 
+/// `Secrets/` holds age-encrypted secrets (`Secrets/<zone>/<area>/<name>.age`).
+/// Nothing under it is ever embedded or indexed, whatever its extension.
+pub fn is_secrets_path(rel: &str) -> bool {
+    let rel = rel.trim_start_matches('/');
+    rel == "Secrets" || rel.starts_with("Secrets/")
+}
 pub fn indexable_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return false;
+    }
+    if is_secrets_path(rel) {
         return false;
     }
     let path = Path::new(rel);
@@ -233,6 +242,10 @@ mod tests {
         assert!(!indexable_path("../Notes/A.md"));
         assert!(!indexable_path("/etc/passwd"));
         assert!(!indexable_path("Notes/A.txt"));
+        // Encrypted secrets are never embedded, even if named like notes.
+        assert!(!indexable_path("Secrets/zone-pawel/cameras/xperia-m2.age"));
+        assert!(!indexable_path("Secrets/zone-pawel/note.md"));
+        assert!(indexable_path("SecretsNotes/a.md"));
         assert!(!indexable_bytes(b"ok\0"));
         assert!(!indexable_bytes(&vec![b'a'; MAX_FILE_BYTES + 1]));
     }

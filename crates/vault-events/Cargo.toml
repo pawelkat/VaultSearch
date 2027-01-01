@@ -31,6 +31,8 @@ vault-common = { path = "../vault-common" }
 vault-doorbell = { path = "../vault-doorbell" }
 vault-rclone = { path = "../vault-rclone" }
 zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"] }
+age = "0.13"
+rpassword = "8"
 
 [dev-dependencies]
 tempfile = "3"
