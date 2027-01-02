@@ -6,5 +6,6 @@
 //! keys; nothing here is doorbell-specific.
 
 pub mod config;
+pub mod lease;
 pub mod presence;
 pub mod session;

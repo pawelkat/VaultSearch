@@ -49,6 +49,7 @@ pub fn router_config(listen: &[String], connect: &[String]) -> Result<Config, Bo
     c.insert_json5("listen/endpoints", &json_list(listen))?;
     c.insert_json5("connect/endpoints", &json_list(connect))?;
     c.insert_json5("scouting/multicast/enabled", "false")?;
+    crate::lease::LeaseConfig::default().apply(&mut c)?;
     Ok(c)
 }
 
@@ -58,6 +59,7 @@ pub fn client_config(connect: &[String]) -> Result<Config, BoxError> {
     c.insert_json5("mode", "\"client\"")?;
     c.insert_json5("connect/endpoints", &json_list(connect))?;
     c.insert_json5("scouting/multicast/enabled", "false")?;
+    crate::lease::LeaseConfig::default().apply(&mut c)?;
     Ok(c)
 }
 

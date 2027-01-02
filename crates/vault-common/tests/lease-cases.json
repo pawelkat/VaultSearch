@@ -1,0 +1,415 @@
+[
+  {
+    "name": "empty file",
+    "file": {},
+    "device": "s24",
+    "leaseMs": 60000,
+    "keepAlive": 4
+  },
+  {
+    "name": "other device ignored",
+    "file": {
+      "devices": {
+        "box": {
+          "leaseMs": 0,
+          "keepAlive": 0
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 60000,
+    "keepAlive": 4
+  },
+  {
+    "name": "device override",
+    "file": {
+      "devices": {
+        "s24": {
+          "app": "VaultHome",
+          "mode": "client",
+          "leaseMs": 120000,
+          "keepAlive": 6
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 120000,
+    "keepAlive": 6
+  },
+  {
+    "name": "lease only",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 30000
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 30000,
+    "keepAlive": 4
+  },
+  {
+    "name": "keepalive only",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": 3
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 60000,
+    "keepAlive": 3
+  },
+  {
+    "name": "router override",
+    "file": {
+      "routers": [
+        {
+          "id": "note4c",
+          "leaseMs": 90000,
+          "keepAlive": 3
+        }
+      ]
+    },
+    "device": "note4c",
+    "leaseMs": 90000,
+    "keepAlive": 3
+  },
+  {
+    "name": "device wins per field",
+    "file": {
+      "routers": [
+        {
+          "id": "s24",
+          "leaseMs": 90000,
+          "keepAlive": 3
+        }
+      ],
+      "devices": {
+        "s24": {
+          "leaseMs": 120000
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 120000,
+    "keepAlive": 3
+  },
+  {
+    "name": "overridden router field ignored",
+    "file": {
+      "routers": [
+        {
+          "id": "s24",
+          "leaseMs": 0,
+          "keepAlive": 3
+        }
+      ],
+      "devices": {
+        "s24": {
+          "leaseMs": 120000
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 120000,
+    "keepAlive": 3
+  },
+  {
+    "name": "minimum bounds",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 1000,
+          "keepAlive": 2
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 1000,
+    "keepAlive": 2
+  },
+  {
+    "name": "maximum bounds",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 3600000,
+          "keepAlive": 16
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 3600000,
+    "keepAlive": 16
+  },
+  {
+    "name": "restore zenoh defaults",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 10000,
+          "keepAlive": 4
+        }
+      }
+    },
+    "device": "s24",
+    "leaseMs": 10000,
+    "keepAlive": 4
+  },
+  {
+    "name": "invalid leaseMs 0",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 0
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs 999",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 999
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs -1",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": -1
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs 3600001",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 3600001
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs 60000.5",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 60000.5
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs \"60000\"",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": "60000"
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs true",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": true
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs null",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": null
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs []",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": []
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs {}",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": {}
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid leaseMs 100000000000000000000",
+    "file": {
+      "devices": {
+        "s24": {
+          "leaseMs": 100000000000000000000
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive 0",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": 0
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive 1",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": 1
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive -1",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": -1
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive 17",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": 17
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive 2.5",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": 2.5
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive \"4\"",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": "4"
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive false",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": false
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive null",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": null
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid keepAlive []",
+    "file": {
+      "devices": {
+        "s24": {
+          "keepAlive": []
+        }
+      }
+    },
+    "device": "s24",
+    "error": true
+  },
+  {
+    "name": "invalid router keepalive",
+    "file": {
+      "routers": [
+        {
+          "id": "note4c",
+          "keepAlive": 0
+        }
+      ]
+    },
+    "device": "note4c",
+    "error": true
+  }
+]

@@ -1933,7 +1933,8 @@ pub async fn run(opts: AgentOpts, mut shutdown: Option<Shutdown>) -> Result<(), 
     }
 
     let session = loop {
-        let config = session_config(&opts.listen, &opts.connect)?;
+        let mut config = session_config(&opts.listen, &opts.connect)?;
+        crate::lease::from_vault(Some(&vault), &opts.device)?.apply(&mut config)?;
         match zenoh::open(config).await {
             Ok(s) => break s,
             Err(e) => {
