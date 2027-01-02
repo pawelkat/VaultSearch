@@ -26,6 +26,7 @@ pub mod event;
 pub mod history;
 pub mod hub;
 pub mod key;
+pub mod lease;
 pub mod net;
 pub mod policy;
 pub mod presence;

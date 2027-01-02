@@ -558,11 +558,20 @@ pub async fn run(
     let ack_file = acks.lock().await.file().to_path_buf();
     tracing::info!("hub {}: transfer acks in {}", opts.name, ack_file.display());
 
-    let session_cfg = if opts.listen.is_empty() {
+    let mut session_cfg = if opts.listen.is_empty() {
         net::client_config(&opts.connect)?
     } else {
         net::router_config(&opts.listen, &opts.connect)?
     };
+    let lease = crate::lease::from_store(&*store.lock().await, &opts.name)?;
+    lease.apply(&mut session_cfg)?;
+    tracing::info!(
+        "hub {}: Zenoh lease {} ms, keep_alive {} (idle keepalive every {} ms)",
+        opts.name,
+        lease.lease_ms,
+        lease.keep_alive,
+        lease.keepalive_interval_ms()
+    );
     let session = zenoh::open(session_cfg).await?;
     if opts.listen.is_empty() {
         tracing::info!(

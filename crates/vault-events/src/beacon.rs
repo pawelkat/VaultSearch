@@ -168,8 +168,10 @@ pub async fn run(opts: BeaconOpts, mut shutdown: Option<Shutdown>) -> Result<(),
     }
     let started_ms = event::now_ms();
     let session = loop {
+        let mut config = net::client_config(&opts.connect)?;
+        crate::lease::from_vault(None, &opts.device)?.apply(&mut config)?;
         let opened = tokio::select! {
-            r = zenoh::open(net::client_config(&opts.connect)?) => Some(r),
+            r = zenoh::open(config) => Some(r),
             _ = wait_shutdown(&mut shutdown) => None,
         };
         match opened {
